@@ -1,0 +1,38 @@
+---
+description: Tests and docs in sync with code changes; TDD workflow
+alwaysApply: true
+---
+
+# Tests and docs in sync
+
+Every change that affects behavior, config, or APIs should update **tests** and **docs** in the same pass. Treat “code + tests + docs” as one unit of change.
+
+## Workflow for any change
+
+1. **Change** – Implement the feature or fix in the right repo(s).
+2. **Tests** – Add or update tests so the change is covered; run the test command to confirm.
+3. **Docs** – Update user-facing docs, config examples, and API/client docs that describe the change.
+
+If a change spans both repos (e.g. new endpoint + client call), do code + tests + docs in **each** repo in that same unit of work.
+
+## Tests in sync
+
+1. **When adding or changing behavior**, add or update tests so the change is covered. Prefer a failing test first for new features or bug fixes; then make it pass.
+2. **Where tests live**:
+   - **gtd-organization-system**: `tests/test_*.py` (and `tests/*.sh` for script tests). API backend: `tests/test_gtd_api.py`. Run: `make test` from repo root.
+   - **gtd-chat-tui-unified**: `service/test_*.py` next to the code under test. Run: `make test-unit` (or `make test` for sanity check).
+3. **Keep tests close to the code**: same package/dir or a sibling `tests/`; runnable via `pytest` or the project’s test command.
+4. **Don’t leave tests broken**: if you change an API or behavior, update the tests in the same change; don’t commit with tests disabled or skipped without a tracked reason.
+
+## Documentation in sync
+
+1. **When behavior or config changes**, update the docs that describe it in the same change:
+   - **User-facing behavior** (commands, shortcuts, options): update in-app help and any README / CONTEXT / PLAN sections that describe usage.
+   - **Configuration** (env vars, flags): update `.env.example` and any README or DOCKER.md that list or explain them.
+   - **APIs** (endpoints, request/response): update the API’s README or docstrings and any client docs (e.g. gtd-chat-tui-unified when calling gtd-organization-system).
+2. **Check these when you change**:
+   - New or changed env var → `.env.example` + README/DOCKER.md if relevant.
+   - New or changed command/route → help text (e.g. `COMMAND_HELP` / `_build_command_help`) and any user-facing docs.
+   - New or changed Docker service or volume → `docker-compose.yml` comments and `DOCKER.md`.
+
+This keeps each repo (and the system across both) consistent and gives newcomers accurate, up-to-date instructions.

@@ -1,0 +1,101 @@
+#!/bin/bash
+# GTD Daily Tips - Show random tips about using the system
+
+# Source common environment (PATH setup)
+COMMON_ENV="$HOME/code/dotfiles/zsh/common_env.sh"
+if [[ ! -f "$COMMON_ENV" && -f "$HOME/code/personal/dotfiles/zsh/common_env.sh" ]]; then
+  COMMON_ENV="$HOME/code/personal/dotfiles/zsh/common_env.sh"
+fi
+if [[ -f "$COMMON_ENV" ]]; then
+  source "$COMMON_ENV"
+fi
+
+
+# Load config
+GTD_CONFIG_FILE="$HOME/.gtd_config"
+if [[ -f "$HOME/code/dotfiles/zsh/.gtd_config" ]]; then
+  GTD_CONFIG_FILE="$HOME/code/dotfiles/zsh/.gtd_config"
+fi
+
+# Tips array
+tips=(
+  "💡 Use 'gtd-capture' throughout the day, then process everything at once"
+  "💡 Log entries trigger random persona advice - use it to get different perspectives"
+  "💡 Use contexts (computer, phone, home) to filter tasks by where you are"
+  "💡 Use energy levels (low, medium, high) to match tasks to your energy"
+  "💡 Process your inbox daily - don't let it pile up"
+  "💡 Weekly reviews are essential - set up the reminder with 'gtd-setup-weekly-reminder'"
+  "💡 Link GTD items to Second Brain notes for better knowledge management"
+  "💡 Use 'gtd-advise --all' to get advice from all personas at once"
+  "💡 Mistress Louiza monitors your progress - she'll scold you if you don't log"
+  "💡 Use 'gtd-task list --context=computer' to see only computer tasks"
+  "💡 Projects can have multiple tasks - use 'gtd-project add-task' to add them"
+  "💡 Archive completed projects to keep your active list clean"
+  "💡 Use 'gtd-search' to find items across your entire GTD system"
+  "💡 Set up Discord notifications to get full messages from Mistress Louiza"
+  "💡 Use 'gtd-context' to get task suggestions based on your current context"
+  "💡 The GTD flow: Capture → Process → Organize → Review"
+  "💡 Use 'gtd-log' to review your daily progress"
+  "💡 Create projects for anything that requires more than one action"
+  "💡 Use 'someday/maybe' for things you might want to do later"
+  "💡 Review your 'waiting-for' list regularly to follow up"
+  "💡 Use 'gtd-brain-discover' to find connections in your Second Brain"
+  "💡 Set up all reminders with 'gtd-setup-all-reminders'"
+  "💡 Use 'gtd-help' for interactive help anytime"
+  "💡 Complete tasks immediately if they take less than 2 minutes"
+  "💡 Use 'gtd-task list --energy=low' when you're tired"
+  "💡 Log your accomplishments - Mistress Louiza will be proud"
+  "💡 Process inbox items one at a time - don't rush"
+  "💡 Use 'gtd-advise david' for GTD methodology questions"
+  "💡 Use 'gtd-advise cal' for deep work and focus advice"
+  "💡 Use 'gtd-advise james' for habit formation help"
+  "💡 Use 'gtd-advise louiza' for accountability and discipline"
+  "💡 Use 'gtd-advise fred' for self-care and emotional support"
+  "💡 Use 'gtd-advise bob' for creativity and calm"
+  "💡 Morning reminder at 8 AM - start your day with logging"
+  "💡 Lunch reminder at 12:30 PM - check your progress"
+  "💡 Evening reminder at 6 PM - review your day"
+  "💡 Mistress Louiza assigns punishments when you don't log - avoid them!"
+  "💡 Use 'gtd-notify' to send yourself reminders"
+  "💡 Test Discord integration with 'gtd-test-discord'"
+  "💡 Use 'gtd-brain-sync' to link GTD items with Second Brain notes"
+  "💡 Progressive summarization helps build your knowledge base"
+  "💡 Use PARA method (Projects, Areas, Resources, Archives) in Second Brain"
+  "💡 Search your logs with 'gtd-log search \"query\"'"
+  "💡 View weekly summary with 'gtd-log week'"
+  "💡 Use 'gtd-project status' to see project progress"
+  "💡 Use 'gtd-task list --priority=urgent_important' to see urgent tasks"
+  "💡 Complete tasks with 'gtd-task complete <task-id>'"
+  "💡 Update tasks with 'gtd-task update <task-id>'"
+  "💡 Move tasks to projects with 'gtd-task move <task-id> <project>'"
+  "💡 Create projects with 'gtd-project create \"name\"'"
+  "💡 View project details with 'gtd-project view <name>'"
+  "💡 Archive projects with 'gtd-project archive <name>'"
+  "💡 Use 'gtd-capture --interactive' for guided capture"
+  "💡 Use 'gtd-capture --type=task' to specify capture type"
+  "💡 Process all inbox items with 'gtd-process --all'"
+  "💡 Do daily review with 'gtd-review daily'"
+  "💡 Do weekly review with 'gtd-review weekly'"
+  "💡 Get help anytime with 'gtd-help'"
+  "💡 Discover commands with 'gtd-help 6'"
+  "💡 Check system status with 'gtd-help 8'"
+  "💡 See common problems with 'gtd-help 9'"
+)
+
+# Get random tip
+tip_index=$((RANDOM % ${#tips[@]}))
+
+# Show tip
+echo ""
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "💡 GTD Tip of the Moment"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo ""
+echo "${tips[$tip_index]}"
+echo ""
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo ""
+echo "💡 Run 'gtd-tips' again for another tip"
+echo "📚 Run 'gtd-help' for interactive help"
+echo ""
+

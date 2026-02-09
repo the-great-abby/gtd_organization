@@ -1,0 +1,190 @@
+#!/bin/bash
+# GTD Daily Log Command - Add entry to daily log
+# Standalone script version of addInfoToDailyLog function
+
+# Source common GTD helpers
+GTD_COMMON="$HOME/code/dotfiles/bin/gtd-common.sh"
+if [[ ! -f "$GTD_COMMON" && -f "$HOME/code/personal/dotfiles/bin/gtd-common.sh" ]]; then
+  GTD_COMMON="$HOME/code/personal/dotfiles/bin/gtd-common.sh"
+fi
+if [[ -f "$GTD_COMMON" ]]; then
+  source "$GTD_COMMON"
+else
+  echo "Warning: gtd-common.sh not found. Some features may not work." >&2
+fi
+
+# Load daily log config if available
+DAILY_LOG_CONFIG="$HOME/.daily_log_config"
+if [[ -f "$HOME/code/dotfiles/zsh/.daily_log_config" ]]; then
+  DAILY_LOG_CONFIG="$HOME/code/dotfiles/zsh/.daily_log_config"
+elif [[ -f "$HOME/code/personal/dotfiles/zsh/.daily_log_config" ]]; then
+  DAILY_LOG_CONFIG="$HOME/code/personal/dotfiles/zsh/.daily_log_config"
+fi
+
+if [[ -f "$DAILY_LOG_CONFIG" ]]; then
+  source "$DAILY_LOG_CONFIG"
+fi
+
+# Default values
+DAILY_LOG_DIR="${DAILY_LOG_DIR:-$HOME/Documents/daily_logs}"
+
+# Get the log entry
+if [[ -z "$1" ]]; then
+  echo "Usage: gtd-daily-log \"Your log entry here\""
+  exit 1
+fi
+
+log_entry="$1"
+
+# Use common date helpers
+today=$(gtd_get_today)
+current_time=$(gtd_get_current_time)
+log_file="${DAILY_LOG_DIR}/${today}.md"
+
+# Expand $HOME if present in path
+log_file="${log_file//\$HOME/$HOME}"
+DAILY_LOG_DIR="${DAILY_LOG_DIR//\$HOME/$HOME}"
+
+# Create directory if it doesn't exist
+if [[ ! -d "$DAILY_LOG_DIR" ]]; then
+  mkdir -p "$DAILY_LOG_DIR" || {
+    echo "Error: Could not create directory $DAILY_LOG_DIR" >&2
+    exit 1
+  }
+fi
+
+# Check if this is the first entry today (before adding the new entry)
+# This determines if we should award daily log gamification
+is_first_entry_today=false
+if [[ ! -f "$log_file" ]]; then
+  is_first_entry_today=true
+else
+  entry_count=$(grep -c "^[0-9][0-9]:[0-9][0-9] -" "$log_file" 2>/dev/null || echo "0")
+  if [[ "$entry_count" == "0" ]]; then
+    is_first_entry_today=true
+  fi
+fi
+
+# Create file with header if it doesn't exist
+if [[ ! -f "$log_file" ]]; then
+  echo "# Daily Log - $today" > "$log_file" || {
+    echo "Error: Could not create log file $log_file" >&2
+    exit 1
+  }
+  echo "" >> "$log_file"
+fi
+
+# Append the entry with timestamp
+echo "${current_time} - ${log_entry}" >> "$log_file" || {
+  echo "Error: Could not write to log file $log_file" >&2
+  exit 1
+}
+
+echo "✓ Added: ${current_time} - ${log_entry}"
+
+# Award gamification for daily log entry (only once per day, on first entry)
+if [[ "$is_first_entry_today" == "true" ]]; then
+  # First entry of the day - award daily log XP and update streak
+  if command -v gtd-gamify-award &>/dev/null; then
+    gtd-gamify-award "daily_log" "" "Daily log entry" "daily_logging" 2>/dev/null || true
+  elif [[ -f "$HOME/code/dotfiles/bin/gtd-gamify-award" ]]; then
+    "$HOME/code/dotfiles/bin/gtd-gamify-award" "daily_log" "" "Daily log entry" "daily_logging" 2>/dev/null || true
+  elif [[ -f "$HOME/code/personal/dotfiles/bin/gtd-gamify-award" ]]; then
+    "$HOME/code/personal/dotfiles/bin/gtd-gamify-award" "daily_log" "" "Daily log entry" "daily_logging" 2>/dev/null || true
+  fi
+fi
+
+# Check if this is a workout/exercise entry and award additional XP (gamification)
+if echo "$log_entry" | grep -qiE "workout|exercise|kettlebell|walk|run|weight|lifting|gym|fitness|training|cardio|strength|squat|deadlift|press|swing|snatch|clean|row|bike|cycling|yoga|stretch|active|movement"; then
+	# Determine if it's intense exercise (running, intense training) or normal
+	exercise_type="exercise"
+	if echo "$log_entry" | grep -qiE "run|running|sprint|intense|hard|heavy|cardio"; then
+		exercise_type="exercise_intense"
+	fi
+	
+	if command -v gtd-gamify-award &>/dev/null; then
+		gtd-gamify-award "$exercise_type" "" "Logged exercise: $log_entry" "exercise" 2>/dev/null || true
+	elif [[ -f "$HOME/code/dotfiles/bin/gtd-gamify-award" ]]; then
+		"$HOME/code/dotfiles/bin/gtd-gamify-award" "$exercise_type" "" "Logged exercise: $log_entry" "exercise" 2>/dev/null || true
+	elif [[ -f "$HOME/code/personal/dotfiles/bin/gtd-gamify-award" ]]; then
+		"$HOME/code/personal/dotfiles/bin/gtd-gamify-award" "$exercise_type" "" "Logged exercise: $log_entry" "exercise" 2>/dev/null || true
+	fi
+fi
+
+# Check for milestones (run in background to not slow down logging)
+MILESTONE_SCRIPT="$(dirname "$0")/gtd-milestone-celebration"
+if [[ -f "$MILESTONE_SCRIPT" ]]; then
+  "$MILESTONE_SCRIPT" >/dev/null 2>&1 &
+fi
+
+# Auto-suggestions from log entry (run in background to not slow down logging)
+AUTO_SUGGEST_SCRIPT="$HOME/code/dotfiles/mcp/gtd_auto_suggest.py"
+if [[ ! -f "$AUTO_SUGGEST_SCRIPT" ]]; then
+  AUTO_SUGGEST_SCRIPT="$HOME/code/personal/dotfiles/mcp/gtd_auto_suggest.py"
+fi
+
+if [[ -f "$AUTO_SUGGEST_SCRIPT" ]]; then
+  # Helper script to extract banter
+  EXTRACT_BANTER="$HOME/code/dotfiles/mcp/extract_banter.py"
+  if [[ ! -f "$EXTRACT_BANTER" ]]; then
+    EXTRACT_BANTER="$HOME/code/personal/dotfiles/mcp/extract_banter.py"
+  fi
+  
+  # Find MCP Python using common helper (virtualenv if available)
+  MCP_PYTHON=$(gtd_get_mcp_python)
+  if [[ -z "$MCP_PYTHON" ]]; then
+    # Fallback if gtd_get_mcp_python not available
+    MCP_DIR="$(dirname "$AUTO_SUGGEST_SCRIPT")"
+    VENV_PYTHON="${MCP_DIR}/venv/bin/python3"
+    if [[ -f "$VENV_PYTHON" ]]; then
+      MCP_PYTHON="$VENV_PYTHON"
+    elif [[ -f "/opt/homebrew/bin/python3" ]]; then
+      MCP_PYTHON="/opt/homebrew/bin/python3"
+    else
+      MCP_PYTHON="python3"
+    fi
+  fi
+  
+  # Verify Python is available
+  if ! command -v "$MCP_PYTHON" &>/dev/null && [[ ! -f "$MCP_PYTHON" ]]; then
+    echo "❌ Python not found at: $MCP_PYTHON" >&2
+    MCP_PYTHON=""
+  fi
+  
+  # Run auto-suggestions in background and save banter
+  (
+    if [[ -z "$MCP_PYTHON" ]]; then
+      exit 0  # Skip if Python not available
+    fi
+    result=$("$MCP_PYTHON" "$AUTO_SUGGEST_SCRIPT" entry "$log_entry" 2>&1)
+    if [[ -f "$EXTRACT_BANTER" ]]; then
+      banter=$(echo "$result" | "$MCP_PYTHON" "$EXTRACT_BANTER" 2>/dev/null)
+    else
+      # Fallback: try simple extraction
+      banter=$(echo "$result" | grep -o '"banter":\s*"[^"]*"' | cut -d'"' -f4)
+    fi
+    
+    if [[ -n "$banter" && "$banter" != "None" && "$banter" != "null" ]]; then
+      # Save banter to display after a brief delay
+      echo "$banter" > "${log_file}.banter.$$"
+    fi
+  ) &
+  
+  # Display banter after processing (non-blocking, appears ~1-2 seconds later)
+  (
+    sleep 2
+    banter_file="${log_file}.banter.$$"
+    if [[ -f "$banter_file" ]]; then
+      banter=$(cat "$banter_file" 2>/dev/null | head -1)
+      if [[ -n "$banter" && "$banter" != "None" && "$banter" != "null" ]]; then
+        echo ""
+        echo "💬 $banter"
+      fi
+      rm -f "$banter_file" 2>/dev/null
+    fi
+  ) &
+fi
+
+exit 0
+
+

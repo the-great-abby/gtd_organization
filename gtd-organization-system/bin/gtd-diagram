@@ -1,0 +1,1417 @@
+#!/bin/bash
+# GTD Diagram Generator - Create diagrams with AI (Mermaid, PlantUML, Graphviz/DOT, or Text)
+
+# Load config
+GTD_CONFIG_FILE="$HOME/.gtd_config"
+if [[ -f "$HOME/code/dotfiles/zsh/.gtd_config" ]]; then
+  GTD_CONFIG_FILE="$HOME/code/dotfiles/zsh/.gtd_config"
+elif [[ -f "$HOME/code/personal/dotfiles/zsh/.gtd_config" ]]; then
+  GTD_CONFIG_FILE="$HOME/code/personal/dotfiles/zsh/.gtd_config"
+fi
+
+if [[ -f "$GTD_CONFIG_FILE" ]]; then
+  source "$GTD_CONFIG_FILE"
+fi
+
+# Find Claude diagram helper (preferred - uses Claude API)
+CLAUDE_DIAGRAM_HELPER=""
+POSSIBLE_PATHS=(
+  "$HOME/code/dotfiles/bin/gtd_claude_diagram_helper.py"
+  "$HOME/code/personal/dotfiles/bin/gtd_claude_diagram_helper.py"
+)
+
+for path in "${POSSIBLE_PATHS[@]}"; do
+  if [[ -f "$path" ]]; then
+    CLAUDE_DIAGRAM_HELPER="$path"
+    break
+  fi
+done
+
+# Fallback to deep model helper if Claude helper not found
+if [[ -z "$CLAUDE_DIAGRAM_HELPER" ]]; then
+  DEEP_MODEL_HELPER=""
+  POSSIBLE_PATHS=(
+    "$HOME/code/dotfiles/bin/gtd_deep_model_helper.py"
+    "$HOME/code/personal/dotfiles/bin/gtd_deep_model_helper.py"
+  )
+
+  for path in "${POSSIBLE_PATHS[@]}"; do
+    if [[ -f "$path" ]]; then
+      DEEP_MODEL_HELPER="$path"
+      break
+    fi
+  done
+fi
+
+# Fallback to persona helper if neither Claude nor deep model helper found
+if [[ -z "$CLAUDE_DIAGRAM_HELPER" ]] && [[ -z "$DEEP_MODEL_HELPER" ]]; then
+  # Find persona helper as fallback
+  PERSONA_HELPER=""
+  POSSIBLE_PATHS=(
+    "$HOME/code/dotfiles/zsh/functions/gtd_persona_helper.py"
+    "$HOME/code/personal/dotfiles/zsh/functions/gtd_persona_helper.py"
+  )
+  
+  for path in "${POSSIBLE_PATHS[@]}"; do
+    if [[ -f "$path" ]]; then
+      PERSONA_HELPER="$path"
+      break
+    fi
+  done
+fi
+
+# Find python
+PYTHON_CMD=""
+if [[ -f "/opt/homebrew/bin/python3" ]]; then
+  PYTHON_CMD="/opt/homebrew/bin/python3"
+elif command -v python3 &>/dev/null; then
+  PYTHON_CMD="python3"
+else
+  echo "❌ python3 not found"
+  exit 1
+fi
+
+# Default output directory
+DIAGRAM_DIR="${GTD_BASE_DIR:-$HOME/Documents/gtd}/diagrams"
+SECOND_BRAIN="${SECOND_BRAIN:-$HOME/Documents/obsidian/Second Brain}"
+
+# Diagram types
+DIAGRAM_TYPES=("flowchart" "mindmap" "sequence" "gantt" "class" "state" "er" "journey" "gitgraph" "pie" "requirement")
+
+# Output formats
+OUTPUT_FORMATS=("mermaid" "plantuml" "dot" "text")
+DEFAULT_FORMAT="dot"
+
+# Clean and validate Mermaid code
+clean_mermaid_code() {
+  local code="$1"
+  local diagram_type="$2"
+  
+  # Remove any leading/trailing whitespace from each line
+  code=$(echo "$code" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  
+  # Remove malformed diagram fragments (like "graph LR fa:fa-check-->fa:fa-coffee")
+  code=$(echo "$code" | grep -vE "^[[:space:]]*[a-z]+[[:space:]]+[A-Z]+[[:space:]]+fa:")
+  
+  # For flowcharts and graphs: fix common syntax issues
+  if echo "$code" | grep -qE "^(flowchart|graph)"; then
+    # Fix subgraph labels with spaces - they need quotes (if not already quoted)
+    code=$(echo "$code" | sed -E 's/subgraph[[:space:]]+([^"]+[[:space:]]+[^"]+)/subgraph "\1"/g')
+    
+    # Fix spacing in edge definitions (B-- "label" should be B -- "label")
+    code=$(echo "$code" | sed -E 's/([A-Za-z0-9]+)--([[:space:]]*"[^"]*")/\1 --\2/g')
+    code=$(echo "$code" | sed -E 's/([A-Za-z0-9]+)--([[:space:]]*-->)/\1 --\2/g')
+    
+    # Ensure all subgraphs are properly closed
+    local subgraph_count=$(echo "$code" | grep -cE "^[[:space:]]*subgraph" 2>/dev/null || echo "0")
+    local end_count=$(echo "$code" | grep -cE "^[[:space:]]*end" 2>/dev/null || echo "0")
+    
+    # Convert to numeric for comparison
+    subgraph_count=${subgraph_count:-0}
+    end_count=${end_count:-0}
+    
+    # If we have subgraphs but missing ends, add them
+    if [[ "$subgraph_count" -gt "$end_count" ]]; then
+      local missing_ends=$((subgraph_count - end_count))
+      # Add missing end statements before the last line (or at the end)
+      for ((i=0; i<missing_ends; i++)); do
+        code="${code}"$'\n'"    end"
+      done
+    fi
+    
+    # Remove invalid style blocks with brackets (like "style AA[System Architecture]")
+    code=$(echo "$code" | grep -vE "^[[:space:]]*style[[:space:]]+[A-Za-z0-9]+\[")
+    
+    # Remove incomplete style blocks (lines ending with just "[")
+    code=$(echo "$code" | grep -vE "^[[:space:]]*style[[:space:]]+[A-Za-z0-9]+\[[[:space:]]*$")
+    
+    # Remove style blocks with malformed syntax
+    code=$(echo "$code" | grep -vE "^[[:space:]]*style[[:space:]]+[A-Za-z0-9]+[[:space:]]+.*#.*[^,)]$")
+  fi
+  
+  # For mindmaps: ensure proper structure and fix common issues
+  if echo "$code" | grep -qE "^mindmap"; then
+    # Check if AI generated completely invalid syntax (node(), title(), style=, etc.)
+    if echo "$code" | grep -qE "(title\(|subTitle\(|node\(|style=|label\()"; then
+      # This is invalid - we need to extract labels and rebuild
+      return 1  # Signal to caller to rebuild
+    fi
+    
+    # Remove all invalid syntax that AI might generate
+    code=$(echo "$code" | grep -vE "^[[:space:]]*(title|subTitle|node|style|label)\(.*\)")
+    code=$(echo "$code" | grep -vE "^[[:space:]]*style=")
+    code=$(echo "$code" | grep -vE "^[[:space:]]*label=")
+    
+    # Fix root node format - should be root(("text")) not root((("text")))
+    code=$(echo "$code" | sed -E 's/root\(\(\(/root((/g' | sed -E 's/root\(\(\(\(/root((/g')
+    code=$(echo "$code" | sed -E 's/root\(\(\(\(\(/root((/g')
+    
+    # Remove any flowchart-like syntax (arrows, semicolons, node IDs)
+    code=$(echo "$code" | grep -vE "^[[:space:]]*[A-Z][[:space:]]*--")
+    code=$(echo "$code" | sed 's/;[[:space:]]*$//')  # Remove trailing semicolons
+    code=$(echo "$code" | sed 's/^[[:space:]]*[A-Z][[:space:]]*\[/    /')  # Convert flowchart nodes to indented text
+    code=$(echo "$code" | sed 's/^[[:space:]]*[A-Z][[:space:]]*{/    /')  # Convert decision nodes to indented text
+    code=$(echo "$code" | sed 's/\[\([^]]*\)\]/\1/g')  # Remove square brackets, keep content
+    code=$(echo "$code" | sed 's/{\([^}]*\)}/\1/g')  # Remove curly braces, keep content
+    
+    # Remove empty lines and clean up
+    code=$(echo "$code" | grep -v '^[[:space:]]*$')
+    
+    # Ensure proper indentation (2 spaces per level)
+    # Keep root node at start (no indent), children at 2 spaces
+    if echo "$code" | grep -qE "^[[:space:]]*root"; then
+      code=$(echo "$code" | sed 's/^[[:space:]]*root/  root/')
+    fi
+  fi
+  
+  # If AI generated invalid mindmap syntax, clean it up
+  if [[ "$diagram_type" == "mindmap" ]]; then
+    # Check if AI generated invalid syntax (like node(), title(), style=, etc.)
+    if echo "$code" | grep -qE "(title|subTitle|node\(|style=|label\(|\"The )"; then
+      echo "⚠️  AI generated invalid mindmap syntax. Generating clean mindmap..." >&2
+      local root_topic=$(echo "$description" | cut -c1-40)
+      
+      # Extract meaningful labels from the invalid syntax
+      local labels=$(echo "$code" | grep -oE 'label\("([^"]+)"' | sed 's/label("//;s/")//' | head -10)
+      local titles=$(echo "$code" | grep -oE 'title\("([^"]+)"' | sed 's/title("//;s/")//' | head -5)
+      
+      # Build clean mindmap structure
+      code="mindmap
+  root((\"${root_topic}\"))"
+      
+      # Add extracted labels as branches
+      local branch_count=0
+      for label in $labels $titles; do
+        if [[ -n "$label" ]] && [[ ${#label} -lt 50 ]] && [[ ${#label} -gt 2 ]]; then
+          code="${code}
+    ${label}"
+          ((branch_count++))
+        fi
+      done
+      
+      # If no good labels found, use default structure
+      if [[ $branch_count -eq 0 ]]; then
+        code="mindmap
+  root((\"${root_topic}\"))
+    Main Topic 1
+      Sub-topic 1.1
+      Sub-topic 1.2
+    Main Topic 2
+      Sub-topic 2.1
+      Sub-topic 2.2
+    Main Topic 3
+      Sub-topic 3.1
+      Sub-topic 3.2"
+      fi
+    fi
+  fi
+  
+  # If AI generated wrong diagram type (flowchart/graph instead of mindmap), convert it
+  if [[ "$diagram_type" == "mindmap" ]] && echo "$code" | grep -qE "^(flowchart|graph)"; then
+    echo "⚠️  AI generated wrong diagram type. Converting to mindmap..." >&2
+    local root_topic=$(echo "$description" | cut -c1-30)
+    
+    # Extract meaningful nodes from the flowchart
+    local nodes=$(echo "$code" | grep -E "^[[:space:]]*[A-Z]\[" | sed 's/.*\[\([^]]*\)\].*/\1/' | head -8)
+    local decisions=$(echo "$code" | grep -E "^[[:space:]]*[A-Z]\{" | sed 's/.*{\([^}]*\)}.*/\1/' | head -8)
+    
+    # Build mindmap structure
+    code="mindmap
+  root((\"${root_topic}\"))"
+    
+    # Add nodes as branches
+    local branch_num=1
+    for node in $nodes; do
+      if [[ "$node" != "$root_topic" ]] && [[ -n "$node" ]]; then
+        code="${code}
+    ${node}"
+        ((branch_num++))
+      fi
+    done
+    
+    # Add decisions as branches too
+    for decision in $decisions; do
+      if [[ -n "$decision" ]]; then
+        code="${code}
+    ${decision}"
+        ((branch_num++))
+      fi
+    done
+    
+    # If no nodes extracted, use default structure
+    if [[ $branch_num -eq 1 ]]; then
+      code="mindmap
+  root((\"${root_topic}\"))
+    Main Branch 1
+      Sub-item 1
+      Sub-item 2
+    Main Branch 2
+      Sub-item 3
+      Sub-item 4"
+    fi
+  fi
+  
+  echo "$code"
+}
+
+# Check if tool is available
+check_tool() {
+  local tool="$1"
+  local install_hint="$2"
+  
+  if ! command -v "$tool" &>/dev/null; then
+    echo "⚠️  $tool not found. $install_hint" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Show help
+show_help() {
+  echo "Usage: gtd-diagram <command> [options]"
+  echo ""
+  echo "Commands:"
+  echo "  create <type> <description>    Create a diagram (AI-generated)"
+  echo "  mindmap <topic>               Create a mindmap (AI-generated)"
+  echo "  flowchart <process>           Create a flowchart (AI-generated)"
+  echo "  save <file>                   Save diagram to Second Brain"
+  echo "  list                           List all diagrams"
+  echo "  view <name>                   View a diagram"
+  echo "  fix <name>                    Fix syntax errors in a diagram"
+  echo ""
+  echo "Options:"
+  echo "  --format, -f <format>         Output format: mermaid, plantuml, dot, text"
+  echo "                                Default: mermaid"
+  echo ""
+  echo "Diagram Types:"
+  echo "  flowchart                     Flowcharts and process diagrams"
+  echo "  mindmap                       Mind maps"
+  echo "  sequence                      Sequence diagrams"
+  echo "  gantt                         Gantt charts"
+  echo "  class                         Class diagrams"
+  echo "  state                         State diagrams"
+  echo "  er                            Entity-relationship diagrams"
+  echo "  journey                       User journey diagrams"
+  echo "  gitgraph                      Git graph diagrams"
+  echo "  pie                           Pie charts"
+  echo "  requirement                   Requirement diagrams"
+  echo ""
+  echo "Output Formats:"
+  echo "  mermaid                       Mermaid.js (default, works in Obsidian/GitHub)"
+  echo "  plantuml                      PlantUML (very reliable with AI, requires Java)"
+  echo "  dot                           Graphviz DOT (simple, reliable, requires Graphviz)"
+  echo "  text                          Simple indented text tree (always works, no dependencies)"
+  echo ""
+  echo "Examples:"
+  echo "  gtd-diagram mindmap \"GTD System Overview\""
+  echo "  gtd-diagram mindmap \"GTD System\" --format plantuml"
+  echo "  gtd-diagram flowchart \"Process\" --format dot"
+  echo "  gtd-diagram mindmap \"Topic\" --format text"
+  echo "  gtd-diagram create sequence \"Daily Log Review Process\""
+  echo "  gtd-diagram save my-diagram.md"
+  echo ""
+}
+
+# Generate prompt for AI based on format and diagram type
+generate_prompt() {
+  local format="$1"
+  local diagram_type="$2"
+  local description="$3"
+  
+  case "$format" in
+    plantuml)
+      if [[ "$diagram_type" == "mindmap" ]]; then
+        echo "Create a PlantUML mindmap diagram for: ${description}
+
+Use @startmindmap and @endmindmap tags.
+Use * for root, ** for first level, *** for second level, etc.
+Format it as a code block with three backticks and plantuml at the start.
+
+Example:
+\`\`\`plantuml
+@startmindmap
+* Root Topic
+** Branch 1
+*** Leaf 1
+*** Leaf 2
+** Branch 2
+*** Leaf 3
+@endmindmap
+\`\`\`
+
+Output ONLY the PlantUML code, no explanations outside the code block."
+      elif [[ "$diagram_type" == "sequence" ]]; then
+        echo "Create a PlantUML sequence diagram for: ${description}
+
+Use @startuml and @enduml tags.
+Use participant declarations and arrows (->, -->, ->>, -->>).
+Format it as a code block with three backticks and plantuml at the start.
+
+Example:
+\`\`\`plantuml
+@startuml
+participant A as Actor
+participant B as System
+A -> B: Request
+B --> A: Response
+@enduml
+\`\`\`
+
+Output ONLY the PlantUML code, no explanations outside the code block."
+      elif [[ "$diagram_type" == "flowchart" ]]; then
+        echo "Create a PlantUML flowchart/activity diagram for: ${description}
+
+Use @startuml and @enduml tags.
+Use :label; for processes, if/then/else for decisions, start/stop for begin/end.
+Format it as a code block with three backticks and plantuml at the start.
+
+Example:
+\`\`\`plantuml
+@startuml
+start
+:Process Step 1;
+:Process Step 2;
+if (Decision?) then (yes)
+  :Action A;
+else (no)
+  :Action B;
+endif
+stop
+@enduml
+\`\`\`
+
+Output ONLY the PlantUML code, no explanations outside the code block."
+      else
+        echo "Create a PlantUML ${diagram_type} diagram for: ${description}
+
+Use @startuml and @enduml tags.
+Use appropriate PlantUML syntax for ${diagram_type}.
+Format it as a code block with three backticks and plantuml at the start.
+
+Output ONLY the PlantUML code, no explanations outside the code block."
+      fi
+      ;;
+    dot)
+      if [[ "$diagram_type" == "mindmap" ]]; then
+        echo "Create a Graphviz DOT graph for a mindmap: ${description}
+
+CRITICAL SYNTAX REQUIREMENTS FOR VALID DOT CODE:
+- MUST use 'graph G {' to start (not 'digraph')
+- Use -- for undirected edges (not ->)
+- ALL node IDs must be simple: letters, numbers, underscore ONLY (Node1, ProjectA, Task_1)
+- NO spaces, NO colons, NO brackets, NO special characters in node IDs
+- ALL node labels go in [label=\"Display Text\"] attribute
+- Define ALL nodes FIRST, then add edges
+- Edge syntax: NodeID1 -- NodeID2 (simple, no labels on edges)
+- NEVER put text directly after -- like 'Node1 -- Text Here' - this is INVALID
+- If displaying text from data, put it in the node label, use simple ID
+
+STEP-BY-STEP PROCESS:
+1. Create simple node IDs (Project1, Task1, Area1, etc.)
+2. Define each node with [label=\"Actual Display Text\"]
+3. Connect nodes using only IDs: NodeID1 -- NodeID2
+
+INVALID SYNTAX (DO NOT USE):
+- ActiveProjects -- Pathfinder Quest: [Name]  ❌ (colons, brackets, spaces)
+- Project -- \"Project Name\"  ❌ (quotes after --)
+- Node1 -- Label Text  ❌ (text after --)
+
+VALID SYNTAX:
+\`\`\`dot
+graph G {
+  Root [label=\"Root Topic\"]
+  Branch1 [label=\"Branch 1\"]
+  Branch2 [label=\"Branch 2\"]
+  Leaf1 [label=\"Leaf 1\"]
+  Leaf2 [label=\"Leaf 2\"]
+  Root -- Branch1
+  Root -- Branch2
+  Branch1 -- Leaf1
+  Branch1 -- Leaf2
+}
+\`\`\`
+
+WHEN USING REAL DATA:
+- Simplify project/task names: \"Pathfinder Quest\" becomes NodeID \"Proj1\" with label \"Pathfinder Quest\"
+- Use simple sequential IDs: Proj1, Proj2, Task1, Task2, Area1, Area2
+- Put the actual names/descriptions ONLY in the label attribute
+
+Output ONLY the DOT code, no explanations outside the code block."
+      elif [[ "$diagram_type" == "flowchart" ]]; then
+        echo "Create a Graphviz DOT digraph for a flowchart: ${description}
+
+CRITICAL SYNTAX REQUIREMENTS:
+- MUST use 'digraph G {' to start (not 'graph')
+- Use -> for directed edges (not --)
+- Node labels with spaces MUST be in quotes: [label=\"Node Name\"]
+- Node IDs must be simple alphanumeric (Start, Process1, Decision, etc.)
+- Edge labels use [label=\"text\"] syntax
+- Valid node shapes: box, ellipse, diamond, circle (use shape= attribute)
+- DO NOT use: 'circle [label=...]' - use proper syntax like 'Node1 [shape=circle, label=\"Text\"]'
+- DO NOT use invalid attributes like 'style reference', 'angle', etc.
+- Keep syntax simple and valid
+- Format it as a code block with three backticks and dot at the start.
+
+Example valid syntax:
+\`\`\`dot
+digraph G {
+  Start [label=\"Start\"]
+  Process1 [label=\"Process Step\"]
+  Decision [shape=diamond, label=\"Decision?\"]
+  End [label=\"End\"]
+  Start -> Process1
+  Process1 -> Decision
+  Decision -> End [label=\"Yes\"]
+  Decision -> Process1 [label=\"No\"]
+}
+\`\`\`
+
+Output ONLY the DOT code, no explanations outside the code block."
+      else
+        echo "Create a Graphviz DOT graph for: ${description}
+
+Use appropriate DOT syntax (graph or digraph).
+Format it as a code block with three backticks and dot at the start.
+
+Output ONLY the DOT code, no explanations outside the code block."
+      fi
+      ;;
+    text)
+      echo "Create a simple indented text tree for: ${description}
+
+Use 2 spaces per indentation level.
+No special syntax, just plain text labels.
+Start with the root topic, then indent children.
+Format it as a code block with three backticks and text at the start.
+
+Example:
+\`\`\`text
+Root Topic
+  Branch 1
+    Leaf 1
+    Leaf 2
+  Branch 2
+    Leaf 3
+    Leaf 4
+\`\`\`
+
+Output ONLY the indented text, no explanations outside the code block."
+      ;;
+    mermaid|*)
+      # Default to Mermaid
+      if [[ "$diagram_type" == "mindmap" ]]; then
+        echo "Create a Mermaid.js MINDMAP diagram for: ${description}
+
+CRITICAL: This MUST be a MINDMAP, not a flowchart or graph!
+
+MINDMAP SYNTAX REQUIREMENTS:
+- MUST start with 'mindmap' (not 'graph' or 'flowchart')
+- Root node format: root((\"Root Topic\")) - use double parentheses
+- Child nodes use indentation (2 spaces per level)
+- NO arrows, NO semicolons, NO curly braces for decisions
+- NO node IDs like A, B, C
+- Just indented text labels - plain text, no functions, no styling
+- DO NOT use: node(), title(), subTitle(), label(), style=, or any function calls
+- DO NOT use: HTML-like syntax or CSS styling
+- Only use simple indented text under the root node
+- Format it as a code block with three backticks and mermaid at the start
+
+Example valid mindmap syntax:
+\`\`\`mermaid
+mindmap
+  root((\"Main Topic\"))
+    Branch 1
+      Leaf 1
+      Leaf 2
+    Branch 2
+      Leaf 3
+      Leaf 4
+\`\`\`
+
+INVALID EXAMPLES (DO NOT USE):
+- node(\"Text\") ❌
+- title(\"Text\") ❌
+- style=\"color:red\" ❌
+- label(\"Text\") ❌
+- subTitle(\"Text\") ❌
+
+The diagram must be syntactically valid and ready to use in Mermaid-compatible viewers."
+      else
+        echo "Create a Mermaid.js ${diagram_type} diagram for: ${description}
+
+CRITICAL SYNTAX REQUIREMENTS:
+- Use ONLY valid Mermaid.js syntax for ${diagram_type}
+- Node IDs must be simple alphanumeric (e.g., A, B, Node1, not 'System Architecture')
+- Labels with spaces or special characters MUST be in quotes: [\"System Architecture\"]
+- Do NOT use style blocks with color codes unless you know the exact syntax
+- Do NOT use dashes or special characters in node IDs
+- Keep node IDs short and simple (A, B, C, Node1, Node2, etc.)
+- Use descriptive labels in quotes for display text
+- For flowcharts: Use format like A[\"Label Text\"] or A{\"Decision\"} or A(\"Process\")
+- Format it as a code block with three backticks and mermaid at the start
+- Only output the Mermaid code, no explanations or markdown formatting outside the code block
+
+Example valid syntax:
+flowchart TD
+    A[\"Start\"]
+    B[\"Process Step\"]
+    C{\"Decision\"}
+    D[\"End\"]
+    A --> B
+    B --> C
+    C -->|Yes| D
+    C -->|No| B
+
+The diagram must be syntactically valid and ready to use in Mermaid-compatible viewers."
+      fi
+      ;;
+  esac
+}
+
+# Extract code from AI response
+extract_code() {
+  local response="$1"
+  local format="$2"
+  
+  local code_block_start=""
+  case "$format" in
+    plantuml) code_block_start="plantuml" ;;
+    dot) code_block_start="dot" ;;
+    text) code_block_start="text" ;;
+    mermaid|*) code_block_start="mermaid" ;;
+  esac
+  
+  # Try to extract code block
+  if echo "$response" | grep -q "$code_block_start"; then
+    # Extract content between code block markers
+    # Use single quotes for the backtick pattern to avoid command substitution
+    local extracted=$(echo "$response" | sed -n "/$code_block_start/,/\`\`\`/p" | sed '1d;$d')
+    if [[ -n "$extracted" && ${#extracted} -ge 10 ]]; then
+      echo "$extracted"
+      return 0
+    fi
+  fi
+  
+  # If that didn't work, try extracting everything after the format keyword
+  local extracted=$(echo "$response" | sed "s/.*$code_block_start//" | sed 's/\`\`\`.*//' | sed '/^$/d')
+  if [[ -n "$extracted" && ${#extracted} -ge 10 ]]; then
+    echo "$extracted"
+    return 0
+  fi
+  
+  return 1
+}
+
+# Generate diagram with AI
+generate_diagram() {
+  local diagram_type="$1"
+  local output_format="$2"
+  shift 2
+  local description="$*"
+  
+  if [[ -z "$description" ]]; then
+    echo "Enter description for $diagram_type:"
+    read description
+  fi
+  
+  if [[ -z "$description" ]]; then
+    echo "❌ Description required"
+    exit 1
+  fi
+  
+  # Validate format
+  if [[ ! " ${OUTPUT_FORMATS[@]} " =~ " ${output_format} " ]]; then
+    echo "❌ Invalid format: $output_format"
+    echo "Valid formats: ${OUTPUT_FORMATS[*]}"
+    exit 1
+  fi
+  
+  echo ""
+  echo "🎨 Generating $diagram_type diagram (format: $output_format)..."
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # Generate prompt based on format
+  local prompt
+  prompt=$(generate_prompt "$output_format" "$diagram_type" "$description")
+
+  # Use Claude API helper (preferred), then deep model, then persona helper
+  local ai_response
+  if [[ -n "$CLAUDE_DIAGRAM_HELPER" && -f "$CLAUDE_DIAGRAM_HELPER" ]]; then
+    echo "🤖 Using Claude API for diagram generation..." >&2
+    local system_prompt="You are an expert at creating visual diagrams and mindmaps. You understand diagram syntax perfectly and generate correct, well-structured diagrams. Pay special attention to proper syntax and structure. For DOT/Graphviz: use simple node IDs (alphanumeric only), define nodes first with [label=\"...\"], connect with simple edges (Node1 -- Node2). Never use colons, brackets, or text directly in edges."
+    ai_response=$("$PYTHON_CMD" "$CLAUDE_DIAGRAM_HELPER" "$prompt" "$system_prompt" 2>&1)
+  elif [[ -n "$DEEP_MODEL_HELPER" && -f "$DEEP_MODEL_HELPER" ]]; then
+    echo "🤖 Using deep analysis model for diagram generation..." >&2
+    local system_prompt="You are an expert at creating visual diagrams and mindmaps. You understand diagram syntax perfectly and generate correct, well-structured diagrams. Pay special attention to proper syntax and structure. For DOT/Graphviz: use simple node IDs (alphanumeric only), define nodes first with [label=\"...\"], connect with simple edges (Node1 -- Node2). Never use colons, brackets, or text directly in edges."
+    ai_response=$("$PYTHON_CMD" "$DEEP_MODEL_HELPER" "$prompt" "$system_prompt" 2>&1)
+  elif [[ -n "$PERSONA_HELPER" && -f "$PERSONA_HELPER" ]]; then
+    echo "⚠️  Using persona helper (Claude/deep model helpers not found)..." >&2
+    ai_response=$("$PYTHON_CMD" "$PERSONA_HELPER" "tim" "$prompt" "diagram_generation" 2>&1)
+  else
+    echo "❌ No AI helper found. Cannot generate diagram." >&2
+    exit 1
+  fi
+  
+  # Extract code from AI response
+  local diagram_code
+  if ! diagram_code=$(extract_code "$ai_response" "$output_format"); then
+    echo "⚠️  AI response didn't contain valid ${output_format} code. Generating basic structure..." >&2
+    diagram_code=""
+  fi
+  
+  # Generate fallback based on format and type
+  if [[ -z "$diagram_code" || ${#diagram_code} -lt 10 ]]; then
+    case "$output_format" in
+      plantuml)
+        case "$diagram_type" in
+          mindmap)
+            diagram_code="@startmindmap
+* $(echo "$description" | cut -c1-30)
+** Branch 1
+*** Leaf 1
+*** Leaf 2
+** Branch 2
+*** Leaf 3
+*** Leaf 4
+@endmindmap"
+            ;;
+          flowchart)
+            diagram_code="@startuml
+start
+:$(echo "$description" | cut -c1-30);
+:Process Step 1;
+:Process Step 2;
+stop
+@enduml"
+            ;;
+          sequence)
+            diagram_code="@startuml
+participant A as Actor
+participant B as System
+A -> B: Request
+B --> A: Response
+@enduml"
+            ;;
+          *)
+            diagram_code="@startuml
+start
+:$(echo "$description" | cut -c1-30);
+stop
+@enduml"
+            ;;
+        esac
+        ;;
+      dot)
+        case "$diagram_type" in
+          mindmap)
+            diagram_code="graph G {
+  Root -- Branch1
+  Root -- Branch2
+  Branch1 -- Leaf1
+  Branch1 -- Leaf2
+  Branch2 -- Leaf3
+}"
+            ;;
+          flowchart)
+            diagram_code="digraph G {
+  Start -> Process1
+  Process1 -> Decision
+  Decision -> End [label=\"Yes\"]
+  Decision -> Process1 [label=\"No\"]
+}"
+            ;;
+          *)
+            diagram_code="digraph G {
+  A -> B
+  A -> C
+}"
+            ;;
+        esac
+        ;;
+      text)
+        diagram_code="$(echo "$description" | cut -c1-30)
+  Branch 1
+    Leaf 1
+    Leaf 2
+  Branch 2
+    Leaf 3
+    Leaf 4"
+        ;;
+      mermaid|*)
+        # Fallback to Mermaid (existing logic)
+        case "$diagram_type" in
+          mindmap)
+            diagram_code="mindmap
+  root((\"$(echo "$description" | cut -c1-20)\"))
+    Branch 1
+      Leaf 1
+      Leaf 2
+    Branch 2
+      Leaf 3
+      Leaf 4"
+            ;;
+          flowchart)
+            diagram_code="flowchart TD
+    Start([Start: $description])
+    Process1[Process Step 1]
+    Process2[Process Step 2]
+    Decision{Decision Point}
+    End([End])
+    
+    Start --> Process1
+    Process1 --> Process2
+    Process2 --> Decision
+    Decision -->|Yes| End
+    Decision -->|No| Process1"
+            ;;
+          sequence)
+            diagram_code="sequenceDiagram
+    participant A as Actor
+    participant B as System
+    
+    A->>B: Request
+    B-->>A: Response"
+            ;;
+          *)
+            diagram_code="graph TD
+    A[$description]
+    B[Related Item 1]
+    C[Related Item 2]
+    A --> B
+    A --> C"
+            ;;
+        esac
+        # Clean Mermaid code if needed
+        if [[ "$output_format" == "mermaid" ]]; then
+          diagram_code=$(clean_mermaid_code "$diagram_code" "$diagram_type")
+        fi
+        ;;
+    esac
+  fi
+  
+  # Create filename based on format
+  local safe_name=$(echo "$description" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g' | sed 's/--*/-/g' | sed 's/^-\|-$//g')
+  local extension="md"
+  case "$output_format" in
+    plantuml) extension="puml" ;;
+    dot) extension="dot" ;;
+    text) extension="txt" ;;
+    mermaid|*) extension="md" ;;
+  esac
+  local filename="${safe_name}.${extension}"
+  local filepath="${DIAGRAM_DIR}/${filename}"
+  
+  # Create directory if needed
+  mkdir -p "$DIAGRAM_DIR"
+  
+  # Create file with diagram based on format
+  case "$output_format" in
+    plantuml)
+      {
+        echo "# ${description}"
+        echo ""
+        echo '```plantuml'
+        echo "${diagram_code}"
+        echo '```'
+        echo ""
+        echo "## Notes"
+        echo "<!-- Add notes about this diagram -->"
+        echo ""
+        echo "## Related"
+        echo "<!-- Link to related items -->"
+        echo ""
+        echo "Created: $(date +"%Y-%m-%d %H:%M")"
+        echo "Type: ${diagram_type}"
+        echo "Format: ${output_format}"
+      } > "$filepath"
+      ;;
+    dot)
+      # Save pure DOT code (no markdown) so it can be directly rendered
+      {
+        echo "// ${description}"
+        echo "// Created: $(date +"%Y-%m-%d %H:%M")"
+        echo "// Type: ${diagram_type}"
+        echo ""
+        echo "${diagram_code}"
+      } > "$filepath"
+      # Also create a markdown companion file for viewing in Obsidian
+      local md_filepath="${DIAGRAM_DIR}/${safe_name}.md"
+      {
+        echo "# ${description}"
+        echo ""
+        echo '```dot'
+        echo "${diagram_code}"
+        echo '```'
+        echo ""
+        echo "## Notes"
+        echo "<!-- Add notes about this diagram -->"
+        echo ""
+        echo "## Related"
+        echo "<!-- Link to related items -->"
+        echo ""
+        echo "Created: $(date +"%Y-%m-%d %H:%M")"
+        echo "Type: ${diagram_type}"
+        echo "Format: ${output_format}"
+        echo ""
+        echo "## Render"
+        echo "To render this diagram, run:"
+        echo "  dot -Tpng ${safe_name}.dot -o ${safe_name}.png"
+        echo "  dot -Tsvg ${safe_name}.dot -o ${safe_name}.svg"
+      } > "$md_filepath"
+      ;;
+    text)
+      {
+        echo "# ${description}"
+        echo ""
+        echo '```text'
+        echo "${diagram_code}"
+        echo '```'
+        echo ""
+        echo "## Plain Text Version"
+        echo ""
+        echo "${diagram_code}"
+        echo ""
+        echo "## Notes"
+        echo "<!-- Add notes about this diagram -->"
+        echo ""
+        echo "## Related"
+        echo "<!-- Link to related items -->"
+        echo ""
+        echo "Created: $(date +"%Y-%m-%d %H:%M")"
+        echo "Type: ${diagram_type}"
+        echo "Format: ${output_format}"
+      } > "$filepath"
+      ;;
+    mermaid|*)
+      {
+        echo "# ${description}"
+        echo ""
+        echo '```mermaid'
+        echo "${diagram_code}"
+        echo '```'
+        echo ""
+        echo "## Notes"
+        echo "<!-- Add notes about this diagram -->"
+        echo ""
+        echo "## Related"
+        echo "<!-- Link to related items -->"
+        echo ""
+        echo "Created: $(date +"%Y-%m-%d %H:%M")"
+        echo "Type: ${diagram_type}"
+        echo "Format: ${output_format}"
+      } > "$filepath"
+      ;;
+  esac
+  
+  # For DOT format, we create both .dot and .md files
+  if [[ "$output_format" == "dot" ]]; then
+    echo "✓ Diagram created: $filepath (pure DOT code for rendering)"
+    echo "✓ Markdown file created: ${DIAGRAM_DIR}/${safe_name}.md (for viewing)"
+    echo ""
+    echo "📊 Preview (Markdown):"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    cat "${DIAGRAM_DIR}/${safe_name}.md"
+  else
+    echo "✓ Diagram created: $filepath"
+    echo ""
+    echo "📊 Preview:"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    cat "$filepath"
+  fi
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # Format-specific viewing instructions
+  case "$output_format" in
+    plantuml)
+      if check_tool "plantuml" "Install with: brew install plantuml"; then
+        echo "💡 To render this PlantUML diagram:"
+        echo "   plantuml ${filepath}"
+        echo ""
+      fi
+      echo "💡 To view in Obsidian, install the PlantUML plugin"
+      echo "💡 Or use online viewer: http://www.plantuml.com/plantuml/uml/"
+      ;;
+    dot)
+      if check_tool "dot" "Install with: brew install graphviz"; then
+        echo "💡 To render this DOT diagram:"
+        echo "   cd ${DIAGRAM_DIR}"
+        echo "   dot -Tpng ${safe_name}.dot -o ${safe_name}.png"
+        echo "   dot -Tsvg ${safe_name}.dot -o ${safe_name}.svg"
+        echo ""
+      fi
+      echo "💡 View the markdown file in Obsidian: ${safe_name}.md"
+      echo "💡 Or use online viewer: https://dreampuf.github.io/GraphvizOnline/"
+      ;;
+    text)
+      echo "💡 This is plain text - view it directly or convert to other formats"
+      ;;
+    mermaid|*)
+      echo "💡 To view in Obsidian or other Mermaid-compatible viewer, open:"
+      echo "   $filepath"
+      ;;
+  esac
+  
+  echo ""
+  echo "💡 To save to Second Brain:"
+  echo "   gtd-diagram save ${filename}"
+  echo ""
+}
+
+# Create mindmap
+create_mindmap() {
+  local format="$1"
+  shift
+  local topic="$*"
+  if [[ -z "$topic" ]]; then
+    echo "Enter mindmap topic:"
+    read topic
+  fi
+  generate_diagram "mindmap" "$format" "$topic"
+}
+
+# Create flowchart
+create_flowchart() {
+  local format="$1"
+  shift
+  local process="$*"
+  if [[ -z "$process" ]]; then
+    echo "Enter process description:"
+    read process
+  fi
+  generate_diagram "flowchart" "$format" "$process"
+}
+
+# Save diagram to Second Brain
+save_diagram() {
+  local filename="$1"
+  
+  if [[ -z "$filename" ]]; then
+    echo "Available diagrams:"
+    for ext in md puml dot txt; do
+      ls -1 "$DIAGRAM_DIR"/*."$ext" 2>/dev/null | xargs -n1 basename
+    done
+    echo ""
+    echo "Enter diagram filename to save:"
+    read filename
+  fi
+  
+  local source_file="${DIAGRAM_DIR}/${filename}"
+  
+  if [[ ! -f "$source_file" ]]; then
+    echo "❌ Diagram not found: $source_file"
+    exit 1
+  fi
+  
+  # Determine where to save in Second Brain
+  local brain_dir="${SECOND_BRAIN}/Resources"
+  if [[ ! -d "$brain_dir" ]]; then
+    brain_dir="${SECOND_BRAIN}"
+  fi
+  
+  local target_file="${brain_dir}/${filename}"
+  
+  # Copy file
+  cp "$source_file" "$target_file"
+  
+  echo "✓ Diagram saved to Second Brain: $target_file"
+  echo ""
+  echo "💡 The diagram is now in your Second Brain and can be viewed in Obsidian"
+  echo ""
+}
+
+# List diagrams
+list_diagrams() {
+  echo ""
+  echo "📊 Your Diagrams"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # Check if directory exists and has files
+  local has_files=false
+  for ext in md puml dot txt; do
+    if ls -1 "$DIAGRAM_DIR"/*."$ext" 2>/dev/null | grep -q .; then
+      has_files=true
+      break
+    fi
+  done
+  
+  if [[ ! -d "$DIAGRAM_DIR" ]] || [[ "$has_files" == false ]]; then
+    echo "No diagrams found. Create one with:"
+    echo "  gtd-diagram mindmap \"Your Topic\""
+    echo ""
+    exit 0
+  fi
+  
+  local count=1
+  # List all diagram files (md, puml, dot, txt)
+  shopt -s nullglob  # Don't expand to literal pattern if no matches
+  for ext in md puml dot txt; do
+    for file in "$DIAGRAM_DIR"/*."$ext"; do
+      if [[ -f "$file" ]]; then
+      local basename=$(basename "$file")
+      local title=$(head -1 "$file" | sed 's/^# //')
+      local type=$(grep "^Type:" "$file" 2>/dev/null | cut -d' ' -f2)
+      local format=$(grep "^Format:" "$file" 2>/dev/null | cut -d' ' -f2)
+      local created=$(grep "^Created:" "$file" 2>/dev/null | cut -d' ' -f2-)
+      
+      echo "$count) $title"
+      echo "   Type: ${type:-unknown}"
+      if [[ -n "$format" ]]; then
+        echo "   Format: $format"
+      fi
+      echo "   File: $basename"
+      if [[ -n "$created" ]]; then
+        echo "   Created: $created"
+      fi
+      echo ""
+      ((count++))
+    fi
+    done
+  done
+  shopt -u nullglob  # Restore default behavior
+}
+
+# View diagram
+view_diagram() {
+  local name="$1"
+  
+  if [[ -z "$name" ]]; then
+    echo "Available diagrams:"
+    list_diagrams
+    echo ""
+    echo "Enter diagram name to view:"
+    read name
+  fi
+  
+  # Remove any extension if present
+  name="${name%.md}"
+  name="${name%.puml}"
+  name="${name%.dot}"
+  name="${name%.txt}"
+  
+  # Try to find the file with any extension
+  local filepath=""
+  for ext in md puml dot txt; do
+    if [[ -f "${DIAGRAM_DIR}/${name}.${ext}" ]]; then
+      filepath="${DIAGRAM_DIR}/${name}.${ext}"
+      break
+    fi
+  done
+  
+  if [[ -z "$filepath" ]]; then
+    echo "❌ Diagram not found: ${DIAGRAM_DIR}/${name}.*"
+    exit 1
+  fi
+  
+  echo ""
+  echo "📊 $name"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  cat "$filepath"
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo "💡 To view rendered diagram, open in Obsidian or Mermaid-compatible viewer"
+  echo ""
+}
+
+# Fix an existing diagram
+fix_diagram() {
+  local name="$1"
+  
+  if [[ -z "$name" ]]; then
+    echo "Available diagrams:"
+    list_diagrams
+    echo ""
+    echo "Enter diagram name to fix:"
+    read name
+  fi
+  
+  # Remove .md extension if present
+  name="${name%.md}"
+  local filepath="${DIAGRAM_DIR}/${name}.md"
+  
+  if [[ ! -f "$filepath" ]]; then
+    echo "❌ Diagram not found: $filepath"
+    exit 1
+  fi
+  
+  echo ""
+  echo "🔧 Fixing diagram: $name"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # Extract ALL mermaid code blocks (there might be multiple, including malformed ones)
+  local all_blocks
+  all_blocks=$(grep -n '```mermaid' "$filepath" | head -1 | cut -d: -f1)
+  
+  if [[ -z "$all_blocks" ]]; then
+    echo "❌ Could not find Mermaid code block in file"
+    exit 1
+  fi
+  
+  # Extract ALL mermaid code blocks and get the last (most complete) one
+  # This handles cases where there are multiple blocks (including malformed ones)
+  local mermaid_code=""
+  local in_block=false
+  local current_block=""
+  local block_count=0
+  
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^\`\`\`mermaid ]]; then
+      if [[ -n "$current_block" ]]; then
+        # Save previous block
+        mermaid_code="$current_block"
+        ((block_count++))
+      fi
+      current_block=""
+      in_block=true
+    elif [[ "$line" =~ ^\`\`\` ]] && [[ "$in_block" == true ]]; then
+      if [[ -n "$current_block" ]]; then
+        # Save this block
+        mermaid_code="$current_block"
+        ((block_count++))
+      fi
+      current_block=""
+      in_block=false
+    elif [[ "$in_block" == true ]]; then
+      current_block="${current_block}${current_block:+$'\n'}${line}"
+    fi
+  done < "$filepath"
+  
+  # If we're still in a block at the end, use it
+  if [[ -n "$current_block" ]]; then
+    mermaid_code="$current_block"
+  fi
+  
+  # If that didn't work, try the simpler sed approach
+  if [[ -z "$mermaid_code" || ${#mermaid_code} -lt 10 ]]; then
+    # Get all blocks and take the last one
+    mermaid_code=$(awk '
+      /```mermaid/ { 
+        in_block=1
+        code=""
+        next
+      }
+      /```/ && in_block {
+        if (code) {
+          blocks[++block_num] = code
+        }
+        code=""
+        in_block=0
+        next
+      }
+      in_block {
+        code = code (code ? "\n" : "") $0
+      }
+      END {
+        if (code) blocks[++block_num] = code
+        if (block_num > 0) print blocks[block_num]
+      }
+    ' "$filepath")
+  fi
+  
+  # Remove any malformed fragments from the code
+  mermaid_code=$(echo "$mermaid_code" | grep -vE "^[[:space:]]*[a-z]+[[:space:]]+[A-Z]+[[:space:]]+fa:")
+  
+  if [[ -z "$mermaid_code" || ${#mermaid_code} -lt 10 ]]; then
+    echo "❌ Could not extract valid Mermaid code from file"
+    exit 1
+  fi
+  
+  # Detect diagram type from actual content (not metadata, which might be wrong)
+  local diagram_type
+  local original_type=$(grep "^Type:" "$filepath" 2>/dev/null | cut -d' ' -f2)
+  
+  if echo "$mermaid_code" | grep -qE "^mindmap"; then
+    diagram_type="mindmap"
+  elif echo "$mermaid_code" | grep -qE "^(flowchart|graph)"; then
+    # If metadata says mindmap but content is flowchart, convert it
+    if [[ "$original_type" == "mindmap" ]]; then
+      echo "⚠️  Converting flowchart to mindmap format..." >&2
+      # Extract nodes and convert to mindmap structure
+      local root_topic=$(head -1 "$filepath" | sed 's/^# //' | cut -c1-30)
+      
+      # Extract node labels properly - handle both [label] and {label} formats
+      # Use awk to properly extract full labels without splitting
+      local all_nodes=$(awk '
+        /\[[^]]+\]/ {
+          match($0, /\[([^]]+)\]/, arr)
+          if (arr[1] != "") print arr[1]
+        }
+        /\{[^}]+\}/ {
+          match($0, /\{([^}]+)\}/, arr)
+          if (arr[1] != "") print arr[1]
+        }
+      ' <<< "$mermaid_code" | grep -v "^[[:space:]]*$" | head -15)
+      
+      # Build mindmap structure
+      mermaid_code="mindmap
+  root((\"${root_topic}\"))"
+      
+      # Add nodes as branches (skip the root topic itself)
+      local branch_count=0
+      while IFS= read -r node; do
+        # Clean up the node text
+        node=$(echo "$node" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [[ "$node" != "$root_topic" ]] && [[ -n "$node" ]] && [[ ${#node} -lt 60 ]] && [[ ${#node} -gt 2 ]]; then
+          mermaid_code="${mermaid_code}
+    ${node}"
+          ((branch_count++))
+        fi
+      done <<< "$all_nodes"
+      
+      # If no nodes extracted, use default structure
+      if [[ $branch_count -eq 0 ]]; then
+        mermaid_code="mindmap
+  root((\"${root_topic}\"))
+    Planning
+      Research
+      Design
+    Implementation
+      Setup
+      Migration
+    Verification
+      Testing
+      Monitoring"
+      fi
+      
+      diagram_type="mindmap"
+    else
+      diagram_type="flowchart"
+    fi
+  else
+    # Fall back to metadata if content detection fails
+    diagram_type="${original_type:-flowchart}"  # default to flowchart
+  fi
+  
+  # Clean the code
+  local cleaned_code
+  cleaned_code=$(clean_mermaid_code "$mermaid_code" "$diagram_type")
+  
+  # Create backup
+  cp "$filepath" "${filepath}.bak"
+  
+  # Rebuild the file
+  local title=$(head -1 "$filepath" | sed 's/^# //')
+  {
+    echo "# ${title}"
+    echo ""
+    echo '```mermaid'
+    echo "${cleaned_code}"
+    echo '```'
+    echo ""
+    echo "## Notes"
+    grep -A 100 "^## Notes" "$filepath" 2>/dev/null | tail -n +2 | head -n -1 || echo "<!-- Add notes about this diagram -->"
+    echo ""
+    echo "## Related"
+    grep -A 100 "^## Related" "$filepath" 2>/dev/null | tail -n +2 | head -n -1 || echo "<!-- Link to related items -->"
+    echo ""
+    echo "Created: $(grep "^Created:" "$filepath" 2>/dev/null | cut -d' ' -f2- || date +"%Y-%m-%d %H:%M")"
+    echo "Type: ${diagram_type}"
+    echo "Fixed: $(date +"%Y-%m-%d %H:%M")"
+  } > "$filepath"
+  
+  echo "✓ Diagram fixed! Backup saved to: ${filepath}.bak"
+  echo ""
+  echo "📊 Fixed diagram:"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  cat "$filepath"
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo "💡 Try viewing it again. If it still has errors, you may need to manually edit it."
+  echo ""
+}
+
+# Main
+main() {
+  local format="$DEFAULT_FORMAT"
+  local cmd=""
+  local args=()
+  
+  # Parse arguments, extracting format flag
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --format|-f)
+        if [[ -n "$2" ]]; then
+          format="$2"
+          shift 2
+        else
+          echo "❌ --format requires a value"
+          exit 1
+        fi
+        ;;
+      --help|-h)
+        show_help
+        exit 0
+        ;;
+      *)
+        if [[ -z "$cmd" ]]; then
+          cmd="$1"
+        else
+          args+=("$1")
+        fi
+        shift
+        ;;
+    esac
+  done
+  
+  # Validate format
+  if [[ ! " ${OUTPUT_FORMATS[@]} " =~ " ${format} " ]]; then
+    echo "❌ Invalid format: $format"
+    echo "Valid formats: ${OUTPUT_FORMATS[*]}"
+    exit 1
+  fi
+  
+  case "$cmd" in
+    create)
+      if [[ ${#args[@]} -lt 1 ]]; then
+        echo "Diagram type required"
+        echo "Types: ${DIAGRAM_TYPES[*]}"
+        exit 1
+      fi
+      local type="${args[0]}"
+      local description="${args[*]:1}"
+      generate_diagram "$type" "$format" "$description"
+      ;;
+    mindmap)
+      local topic="${args[*]}"
+      create_mindmap "$format" "$topic"
+      ;;
+    flowchart)
+      local process="${args[*]}"
+      create_flowchart "$format" "$process"
+      ;;
+    save)
+      save_diagram "${args[0]}"
+      ;;
+    list)
+      list_diagrams
+      ;;
+    view)
+      view_diagram "${args[0]}"
+      ;;
+    fix)
+      fix_diagram "${args[0]}"
+      ;;
+    "")
+      show_help
+      exit 0
+      ;;
+    *)
+      echo "Unknown command: $cmd"
+      echo "Run 'gtd-diagram --help' for usage"
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
+

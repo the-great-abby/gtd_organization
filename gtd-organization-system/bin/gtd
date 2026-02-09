@@ -1,0 +1,19 @@
+#!/bin/bash
+# GTD Life OS entry point
+# No args → home. "tui" → TUI. "chat" → chat with system. Else → gtd-cli.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ $# -eq 0 ]]; then
+  "$SCRIPT_DIR/gtd-dashboard" --compact
+  echo ""
+  echo "Quick: gtd now | gtd capture | gtd tui | gtd chat"
+  exit 0
+fi
+if [[ "$1" == "tui" ]]; then
+  shift
+  exec "$SCRIPT_DIR/gtd-wizard-tui.py" "$@"
+fi
+if [[ "$1" == "chat" ]]; then
+  shift
+  exec "$SCRIPT_DIR/claude-ask-tui" --persona life_os "$@"
+fi
+exec "$SCRIPT_DIR/gtd-cli" "$@"

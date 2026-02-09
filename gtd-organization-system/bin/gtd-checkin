@@ -1,0 +1,1495 @@
+#!/bin/bash
+# GTD Check-In - Morning and Evening Check-In Process
+
+# Source common GTD helpers
+GTD_COMMON="$HOME/code/dotfiles/bin/gtd-common.sh"
+if [[ ! -f "$GTD_COMMON" && -f "$HOME/code/personal/dotfiles/bin/gtd-common.sh" ]]; then
+  GTD_COMMON="$HOME/code/personal/dotfiles/bin/gtd-common.sh"
+fi
+if [[ -f "$GTD_COMMON" ]]; then
+  source "$GTD_COMMON"
+else
+  echo "Warning: gtd-common.sh not found. Some features may not work." >&2
+fi
+
+# Load daily log config
+DAILY_LOG_CONFIG="$HOME/.daily_log_config"
+if [[ -f "$HOME/code/dotfiles/zsh/.daily_log_config" ]]; then
+  DAILY_LOG_CONFIG="$HOME/code/dotfiles/zsh/.daily_log_config"
+elif [[ -f "$HOME/code/personal/dotfiles/zsh/.daily_log_config" ]]; then
+  DAILY_LOG_CONFIG="$HOME/code/personal/dotfiles/zsh/.daily_log_config"
+fi
+
+if [[ -f "$DAILY_LOG_CONFIG" ]]; then
+  source "$DAILY_LOG_CONFIG"
+fi
+
+# Paths are already initialized by init_gtd_paths in gtd-common.sh (DRY - reuse existing helper)
+# Additional paths (with fallbacks)
+DAILY_LOG_DIR="${DAILY_LOG_DIR:-$HOME/Documents/daily_logs}"
+HABITS_PATH="${HABITS_PATH:-${GTD_BASE_DIR}/habits}"
+# TASKS_PATH, PROJECTS_PATH, AREAS_PATH, INBOX_PATH are already set by init_gtd_paths
+
+# Use common date helpers
+TODAY=$(gtd_get_today)
+NOW=$(gtd_get_current_time)
+DATE_CMD=$(gtd_get_date_cmd)
+DAY_OF_WEEK=$($DATE_CMD +"%A")
+
+# Find persona helper for AI suggestions (use deep thinking version for cloud model)
+PERSONA_HELPER=""
+POSSIBLE_PATHS=(
+  "$HOME/code/personal/dotfiles/zsh/functions/gtd_persona_helper_deep.py"
+  "$HOME/code/dotfiles/zsh/functions/gtd_persona_helper_deep.py"
+)
+
+for path in "${POSSIBLE_PATHS[@]}"; do
+  if [[ -f "$path" ]]; then
+    PERSONA_HELPER="$path"
+    break
+  fi
+done
+
+# Get AI suggestions based on recent log entries
+get_ai_suggestions() {
+  local review_type="${1:-morning}"  # morning or evening
+  local days_back="${2:-3}"  # How many days to analyze
+  
+  if [[ -z "$PERSONA_HELPER" || ! -f "$PERSONA_HELPER" ]]; then
+    return 1  # Persona helper not available
+  fi
+  
+  local PYTHON_CMD=$(gtd_get_mcp_python)
+  if [[ -z "$PYTHON_CMD" ]]; then
+    return 1  # Python not available
+  fi
+  
+  # Collect recent log entries - ALWAYS include today's log, then previous days
+  local log_content=""
+  local entry_count=0
+  
+  # First, always include today's log
+  local today_log_file="${DAILY_LOG_DIR}/${TODAY}.md"
+  if [[ -f "$today_log_file" ]]; then
+    # Extract all content from today's log (not just timestamp entries)
+    # Get first 50 lines to capture morning review, priorities, etc.
+    local today_content=$(head -50 "$today_log_file" 2>/dev/null)
+    if [[ -n "$today_content" ]]; then
+      log_content="--- TODAY (${TODAY}) ---\n${today_content}"
+      local count=$(echo "$today_content" | wc -l | tr -d ' ')
+      entry_count=$((entry_count + count))
+    fi
+  fi
+  
+  # Then include previous days (skip today since we already added it)
+  for i in $(seq 1 $((days_back - 1))); do
+    local check_date=""
+    if [[ "$(uname)" == "Darwin" ]]; then
+      check_date=$($DATE_CMD -v-${i}d +"%Y-%m-%d" 2>/dev/null || echo "")
+    else
+      check_date=$($DATE_CMD -d "-${i} days" +"%Y-%m-%d" 2>/dev/null || echo "")
+    fi
+    
+    if [[ -n "$check_date" ]]; then
+      local log_file="${DAILY_LOG_DIR}/${check_date}.md"
+      if [[ -f "$log_file" ]]; then
+        # Extract log entries (lines with timestamps) and also morning review summaries
+        local entries=$(grep -E "^[0-9][0-9]:[0-9][0-9] -|morning review|🌅|priority|goal" "$log_file" 2>/dev/null | head -30)
+        if [[ -n "$entries" ]]; then
+          if [[ -n "$log_content" ]]; then
+            log_content="${log_content}\n\n--- ${check_date} ---\n${entries}"
+          else
+            log_content="--- ${check_date} ---\n${entries}"
+          fi
+          local count=$(echo "$entries" | wc -l | tr -d ' ')
+          entry_count=$((entry_count + count))
+        fi
+      fi
+    fi
+  done
+  
+  # Only get suggestions if we have log entries
+  if [[ -z "$log_content" || $entry_count -eq 0 ]]; then
+    # Debug: Log why we're failing (to stderr so it doesn't pollute output)
+    if [[ -z "$log_content" ]]; then
+      echo "Warning: No log content found for AI suggestions" >&2
+    else
+      echo "Warning: Found log content but entry count is 0" >&2
+    fi
+    return 1
+  fi
+  
+  # Determine persona based on review type
+  local persona="hank"  # Default to Hank for general advice
+  if [[ "$review_type" == "morning" ]]; then
+    persona="hank"  # Practical morning advice
+  else
+    persona="louiza"  # Accountability for evening
+  fi
+  
+  # Create prompt based on review type
+  local prompt=""
+  if [[ "$review_type" == "morning" ]]; then
+    prompt=$(printf "You are reviewing my daily logs to provide morning review suggestions. I've included today's log (if it exists) and the previous %d days of logs.\n\nPlease analyze these logs and provide 2-3 brief, actionable suggestions for my morning review. Focus on:\n- Priorities I should consider today based on recent activity\n- Patterns you notice in my work/habits\n- What I should focus on or be aware of today\n- Any incomplete items or follow-ups needed\n\nKeep suggestions concise (1-2 sentences each) and practical. Base suggestions ONLY on what's actually in the logs - don't make assumptions.\n\nLog entries:\n%s" "$days_back" "$log_content")
+  else
+    prompt=$(printf "Based on my recent daily log entries from the last %d days (including today), provide 2-3 brief suggestions for improvement, patterns you notice, and what I should focus on tomorrow. Be encouraging but honest. Keep it concise.\n\nLog entries:\n%s" "$days_back" "$log_content")
+  fi
+  
+  # Use Claude directly for AI suggestions (not Ollama via persona helper)
+  # Find the generate_ai_suggestions.py script
+  local suggestion_script=""
+  if [[ -f "$HOME/code/dotfiles/mcp/generate_ai_suggestions.py" ]]; then
+    suggestion_script="$HOME/code/dotfiles/mcp/generate_ai_suggestions.py"
+  elif [[ -f "$HOME/code/personal/dotfiles/mcp/generate_ai_suggestions.py" ]]; then
+    suggestion_script="$HOME/code/personal/dotfiles/mcp/generate_ai_suggestions.py"
+  fi
+  
+  local suggestion=""
+  local error_output=""
+  
+  if [[ -n "$suggestion_script" && -f "$suggestion_script" ]]; then
+    # Use Claude-based suggestion generator
+    # Set PYTHONPATH to include the mcp directory and parent
+    export PYTHONPATH="$(dirname "$suggestion_script"):$(dirname "$(dirname "$suggestion_script")"):${PYTHONPATH:-}"
+    
+    # Write log content to temporary file to avoid command-line quoting issues
+    local temp_log_file=""
+    temp_log_file=$(mktemp /tmp/gtd_ai_suggestions_log.XXXXXX 2>/dev/null || echo "/tmp/gtd_ai_suggestions_log.$$")
+    echo -e "$log_content" > "$temp_log_file"
+    
+    # Use timeout if available (Claude API calls should be faster, 60s should be enough)
+    if command -v gtimeout &>/dev/null; then
+      error_output=$(gtimeout 60 "$PYTHON_CMD" "$suggestion_script" "$review_type" "$days_back" < "$temp_log_file" 2>&1)
+      suggestion="$error_output"
+    elif command -v timeout &>/dev/null; then
+      error_output=$(timeout 60 "$PYTHON_CMD" "$suggestion_script" "$review_type" "$days_back" < "$temp_log_file" 2>&1)
+      suggestion="$error_output"
+    else
+      # No timeout available, just try to get suggestion
+      error_output=$("$PYTHON_CMD" "$suggestion_script" "$review_type" "$days_back" < "$temp_log_file" 2>&1)
+      suggestion="$error_output"
+    fi
+    
+    # Clean up temp file
+    rm -f "$temp_log_file" 2>/dev/null || true
+    
+    # Filter out error messages
+    suggestion=$(echo "$suggestion" | grep -v "^Error:" | grep -v "^Usage:" | grep -v "^⚠️" || echo "")
+  else
+    # Fallback to persona helper if Claude script not found
+    # Use URGENT priority (40) for foreground/interactive requests like morning check-in
+    export GTD_REQUEST_PRIORITY=40
+    # Use timeout if available to prevent hanging
+    # Deep model uses async polling (up to 5 minutes), so we need longer timeout (360s = 6 min)
+    # Use printf %q to properly quote the prompt for command line
+    local quoted_prompt=$(printf '%q' "$prompt")
+    # Enable GTD tools so the AI can access tasks, projects, logs, etc. for better suggestions
+    local flags="--enable-gtd-tools"
+    
+    # Capture stderr separately to avoid polluting output, but allow errors to be logged
+    if command -v gtimeout &>/dev/null; then
+      error_output=$(eval "gtimeout 360 $PYTHON_CMD \"$PERSONA_HELPER\" \"$persona\" $quoted_prompt \"\" $flags" 2>&1)
+      suggestion=$(echo "$error_output" | grep -v "^Error:" | grep -v "^Usage:" || echo "")
+    elif command -v timeout &>/dev/null; then
+      error_output=$(eval "timeout 360 $PYTHON_CMD \"$PERSONA_HELPER\" \"$persona\" $quoted_prompt \"\" $flags" 2>&1)
+      suggestion=$(echo "$error_output" | grep -v "^Error:" | grep -v "^Usage:" || echo "")
+    else
+      # No timeout available, just try to get suggestion (may take a while)
+      # Deep persona helper has its own timeout handling for async responses (max 5 min polling)
+      error_output=$(eval "$PYTHON_CMD \"$PERSONA_HELPER\" \"$persona\" $quoted_prompt \"\" $flags" 2>&1)
+      suggestion=$(echo "$error_output" | grep -v "^Error:" | grep -v "^Usage:" || echo "")
+    fi
+    unset GTD_REQUEST_PRIORITY
+  fi
+  
+  # If we got an error, log it but don't fail the check-in
+  if echo "$error_output" | grep -q "^Error:"; then
+    echo "Warning: AI suggestion generation failed: $(echo "$error_output" | grep "^Error:" | head -1)" >&2
+  fi
+  
+  # Clean up the suggestion
+  if [[ -n "$suggestion" ]]; then
+    # Check if this is persona helper format (has divider lines) or Claude direct format
+    if echo "$suggestion" | grep -q "^━"; then
+      # Persona helper format: Extract just the advice content (between the divider lines)
+      suggestion=$(echo "$suggestion" | sed -n '/^━/,/^━/p' | sed '1d;$d' | sed '/^$/d' | grep -v '^[[:space:]]*[0-9]\+[[:space:]]*$' | grep -v '^@make' | grep -v '^([0-9]\+-[0-9]\+)')
+    else
+      # Claude direct format: Just clean up any debug output
+      suggestion=$(echo "$suggestion" | grep -v '^[[:space:]]*[0-9]\+[[:space:]]*$' | grep -v '^@make' | grep -v '^([0-9]\+-[0-9]\+)' | sed '/^$/d')
+    fi
+  fi
+  
+  if [[ -n "$suggestion" && ${#suggestion} -gt 20 ]]; then
+    echo "$suggestion"
+    return 0
+  fi
+  
+  # If we have a suggestion but it's short, still return it (might be valid)
+  if [[ -n "$suggestion" && ${#suggestion} -gt 5 ]]; then
+    echo "$suggestion"
+    return 0
+  fi
+  
+  return 1
+}
+
+# Review pending AI suggestions
+review_pending_suggestions() {
+  clear
+  echo ""
+  gtd_print_header "📋 Review Pending Suggestions" "" "$CYAN"
+  
+  SUGGESTIONS_DIR="${GTD_BASE_DIR}/suggestions"
+  if [[ ! -d "$SUGGESTIONS_DIR" ]]; then
+    gtd_print_info "No suggestions directory found. No pending suggestions."
+    echo ""
+    gtd_quick_pause
+    return 0
+  fi
+  
+  local pending_count=0
+  local suggestions=()
+  
+  # Find all pending suggestions
+  for suggestion_file in "$SUGGESTIONS_DIR"/*.json; do
+    if [[ -f "$suggestion_file" ]]; then
+      local status=$(grep -o '"status":\s*"[^"]*"' "$suggestion_file" 2>/dev/null | cut -d'"' -f4)
+      if [[ "$status" == "pending" ]]; then
+        suggestions+=("$suggestion_file")
+        ((pending_count++))
+      fi
+    fi
+  done
+  
+  if [[ $pending_count -eq 0 ]]; then
+    gtd_print_success "No pending suggestions!"
+    echo ""
+    gtd_quick_pause
+    return 0
+  fi
+  
+  echo "You have $pending_count pending suggestion(s)."
+  echo ""
+  echo "Processing suggestions..."
+  echo ""
+  
+  for suggestion_file in "${suggestions[@]}"; do
+    local suggestion_id=$(basename "$suggestion_file" .json)
+    local title=$(grep -o '"title":\s*"[^"]*"' "$suggestion_file" 2>/dev/null | cut -d'"' -f4)
+    local reason=$(grep -o '"reason":\s*"[^"]*"' "$suggestion_file" 2>/dev/null | cut -d'"' -f4)
+    local confidence=$(grep -o '"confidence":\s*[0-9.]*' "$suggestion_file" 2>/dev/null | cut -d':' -f2 | tr -d ' ')
+    
+    gtd_print_divider "━" 70 "$CYAN"
+    echo "💡 Suggestion: $title"
+    echo "   Reason: $reason"
+    echo "   Confidence: $confidence"
+    echo ""
+    echo "What would you like to do?"
+    echo ""
+    echo "  1) Create task from suggestion"
+    echo "  2) Dismiss suggestion"
+    echo "  3) Skip (view next)"
+    echo ""
+    echo -n "Choose: "
+    read suggestion_choice
+    
+    case "$suggestion_choice" in
+      1)
+        # Create task using gtd-task
+        echo ""
+        echo "Creating task..."
+        if command -v gtd-task &>/dev/null; then
+          gtd-task add --non-interactive "$title" 2>&1
+        elif [[ -f "$HOME/code/dotfiles/bin/gtd-task" ]]; then
+          "$HOME/code/dotfiles/bin/gtd-task" add --non-interactive "$title" 2>&1
+        elif [[ -f "$HOME/code/personal/dotfiles/bin/gtd-task" ]]; then
+          "$HOME/code/personal/dotfiles/bin/gtd-task" add --non-interactive "$title" 2>&1
+        fi
+        
+        if [[ $? -eq 0 ]]; then
+          # Mark suggestion as accepted
+          local PYTHON_CMD=$(gtd_get_mcp_python)
+          if [[ -z "$PYTHON_CMD" ]]; then
+            PYTHON_CMD="python3"
+          fi
+          
+          if command -v "$PYTHON_CMD" &>/dev/null; then
+            suggestion_type=$("$PYTHON_CMD" -c "
+import json
+file = '$suggestion_file'
+with open(file, 'r') as f:
+    data = json.load(f)
+data['status'] = 'accepted'
+suggestion_type = data.get('type', 'task')
+with open(file, 'w') as f:
+    json.dump(data, f, indent=2)
+print(suggestion_type)
+" 2>/dev/null)
+            
+            # Track suggestion acceptance for preferences learning
+            if command -v gtd-preferences-learn &>/dev/null; then
+              gtd-preferences-learn track-feature "suggestion" "$suggestion_type" "accepted" 2>/dev/null || true
+            fi
+          fi
+          gtd_print_success "Task created from suggestion"
+        else
+          gtd_print_error "Failed to create task"
+        fi
+        ;;
+      2)
+        # Mark as dismissed
+        local PYTHON_CMD=$(gtd_get_mcp_python)
+        if [[ -z "$PYTHON_CMD" ]]; then
+          PYTHON_CMD="python3"
+        fi
+        
+        if command -v "$PYTHON_CMD" &>/dev/null; then
+          suggestion_type=$("$PYTHON_CMD" -c "
+import json
+file = '$suggestion_file'
+with open(file, 'r') as f:
+    data = json.load(f)
+data['status'] = 'dismissed'
+suggestion_type = data.get('type', 'task')
+with open(file, 'w') as f:
+    json.dump(data, f, indent=2)
+print(suggestion_type)
+" 2>/dev/null)
+          
+          # Track suggestion dismissal for preferences learning
+          if command -v gtd-preferences-learn &>/dev/null; then
+            gtd-preferences-learn track-feature "suggestion" "$suggestion_type" "dismissed" 2>/dev/null || true
+          fi
+          
+          gtd_print_success "Suggestion dismissed"
+        fi
+        ;;
+      3|"")
+        echo "→ Skipping..."
+        ;;
+      *)
+        echo "Invalid choice, skipping..."
+        ;;
+    esac
+    echo ""
+  done
+  
+  echo ""
+  gtd_quick_pause
+}
+
+# Morning check-in
+morning_checkin() {
+  # Set error handling - don't exit on errors, just continue
+  set +e
+  
+  # Check if daily log exists and has morning review - if not, generate with Claude
+  local log_file="${DAILY_LOG_DIR}/${TODAY}.md"
+  local has_morning_review=false
+  if [[ -f "$log_file" ]]; then
+    # Check if morning review entry exists in the log
+    if grep -qi "morning review\|🌅.*morning" "$log_file" 2>/dev/null; then
+      has_morning_review=true
+    fi
+  fi
+  
+  if [[ ! -f "$log_file" || "$has_morning_review" == "false" ]]; then
+    # Check if we're in the morning (before 2 PM) and Claude is available
+    local current_hour=$(date +"%H" 2>/dev/null || echo "12")
+    current_hour=$((10#$current_hour))  # Remove leading zeros
+    
+    if [[ $current_hour -lt 14 ]]; then
+      # Morning: Try to use Claude to generate morning review
+      clear
+      echo ""
+      echo -e "${BOLD}${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+      echo -e "${BOLD}${CYAN}🌅 Morning Check-In - ${TODAY} (${DAY_OF_WEEK})${NC}"
+      echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+      echo ""
+      if [[ ! -f "$log_file" ]]; then
+        echo "📝 No daily log found for today ($TODAY)"
+      else
+        echo "📝 Daily log exists but no morning review found for today ($TODAY)"
+      fi
+      echo "🤖 Generating morning review with Claude API..."
+      echo ""
+      
+      # Use direct Python script to call Claude API (bypasses CLI)
+      local mcp_dir=""
+      if [[ -f "$HOME/code/dotfiles/mcp/generate_morning_review.py" ]]; then
+        mcp_dir="$HOME/code/dotfiles/mcp"
+      elif [[ -f "$HOME/code/personal/dotfiles/mcp/generate_morning_review.py" ]]; then
+        mcp_dir="$HOME/code/personal/dotfiles/mcp"
+      fi
+      
+      if [[ -n "$mcp_dir" && -d "$mcp_dir" ]]; then
+        echo "   Found morning review generator at: $mcp_dir"
+        echo "   Generating morning review with Claude API..."
+        echo ""
+        
+        # Show thinking timer for Claude generation
+        show_thinking_timer "Generating morning review with Claude" &
+        local timer_pid=$!
+        
+        # Use Python from venv if available, otherwise system Python
+        local python_cmd=""
+        if [[ -f "$mcp_dir/venv/bin/python3" ]]; then
+          python_cmd="$mcp_dir/venv/bin/python3"
+        elif [[ -f "$mcp_dir/venv/bin/python" ]]; then
+          python_cmd="$mcp_dir/venv/bin/python"
+        elif command -v python3 &>/dev/null; then
+          python_cmd="python3"
+        else
+          python_cmd="python"
+        fi
+        
+        # Set PYTHONPATH to include the mcp directory and parent
+        export PYTHONPATH="${mcp_dir}:$(dirname "$mcp_dir"):${PYTHONPATH:-}"
+        
+        # Run the direct Python script (calls Claude API directly)
+        # Capture both stdout and stderr
+        local claude_output=""
+        if cd "$mcp_dir" 2>/dev/null; then
+          # Activate venv if it exists
+          if [[ -f "$mcp_dir/venv/bin/activate" ]]; then
+            source venv/bin/activate 2>/dev/null
+          fi
+          
+          # Run the script and capture output
+          claude_output=$("$python_cmd" generate_morning_review.py "$TODAY" 2>&1)
+          local claude_exit_code=$?
+        else
+          echo "⚠️  Could not change to directory: $mcp_dir" >&2
+          claude_exit_code=1
+        fi
+        
+        # Stop the thinking timer
+        stop_thinking_timer $timer_pid
+        
+        # Show Claude's output
+        if [[ -n "$claude_output" ]]; then
+          echo "$claude_output"
+          echo ""
+        fi
+        
+        # Debug: Show exit code
+        if [[ $claude_exit_code -ne 0 ]]; then
+          echo "⚠️  Claude call exited with code: $claude_exit_code" >&2
+        fi
+        
+        # Check if daily log was created
+        if [[ -f "$log_file" ]]; then
+          echo ""
+          echo "✅ Morning review generated and saved to daily log!"
+          echo ""
+          echo "📝 Daily log preview:"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          head -20 "$log_file" 2>/dev/null || cat "$log_file"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "💡 You can view the full log with: gtd-log"
+          echo ""
+          gtd_enter_to_continue
+          return 0  # Exit early - morning review is done
+        elif [[ $claude_exit_code -eq 0 ]]; then
+          echo ""
+          echo "⚠️  Claude responded but daily log was not created."
+          echo "   Continuing with manual check-in..."
+          echo ""
+          sleep 2
+        else
+          echo ""
+          echo "⚠️  Claude generation failed (exit code: $claude_exit_code)."
+          echo "   Continuing with manual check-in..."
+          echo ""
+          sleep 2
+        fi
+      else
+        echo "⚠️  Morning review generator script not found. Continuing with manual check-in..."
+        echo ""
+      fi
+    fi
+  fi
+  
+  clear
+  echo ""
+  echo -e "${BOLD}${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+  echo -e "${BOLD}${CYAN}🌅 Morning Check-In - ${TODAY} (${DAY_OF_WEEK})${NC}"
+  echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+  echo ""
+  
+  # Load pre-generated AI suggestions (generated at 3am)
+  # Suggestions are pre-generated nightly so they're ready immediately
+  local suggestions_dir="${GTD_BASE_DIR:-$HOME/Documents/gtd}/checkin_suggestions"
+  local morning_suggestions_file="${suggestions_dir}/morning_${TODAY}.txt"
+  local ai_suggestions=""
+  
+  if [[ -f "$morning_suggestions_file" ]]; then
+    ai_suggestions=$(cat "$morning_suggestions_file" 2>/dev/null)
+    # Check if file is empty or just whitespace
+    if [[ -z "${ai_suggestions// }" ]]; then
+      ai_suggestions=""
+    fi
+  fi
+  
+  # Fallback: Generate suggestions on-demand if pre-generated ones don't exist or are empty
+  if [[ -z "$ai_suggestions" ]]; then
+    # Show thinking timer for AI generation (may take a while)
+    show_thinking_timer "Generating AI suggestions from logs" &
+    local timer_pid=$!
+    
+    # Generate suggestions on-demand (don't fail if this errors)
+    set +e  # Don't exit on error
+    # Capture both stdout and stderr to see what's happening
+    local suggestion_output=""
+    suggestion_output=$(get_ai_suggestions "morning" 5 2>&1)  # Use 5 days for more context
+    local ai_exit_code=$?
+    set -e  # Re-enable error handling
+    
+    # Stop the thinking timer
+    stop_thinking_timer $timer_pid
+    
+    # Extract the suggestion (filter out error messages, but keep the actual response)
+    # First, try to get just the response (everything that's not an error/warning)
+    ai_suggestions=$(echo "$suggestion_output" | grep -v "^Warning:" | grep -v "^Error:" | grep -v "^Usage:" | grep -v "^⚠️" | grep -v "^Error:" || echo "")
+    
+    # If we got output but it's empty after filtering, use the raw output (might be valid)
+    if [[ -z "$ai_suggestions" && -n "$suggestion_output" ]]; then
+      # Check if the output itself is valid (not just error messages)
+      if ! echo "$suggestion_output" | grep -qE "^(Warning:|Error:|Usage:|⚠️)"; then
+        ai_suggestions="$suggestion_output"
+      fi
+    fi
+    
+    # Save generated suggestions for future use (even if we just generated them)
+    if [[ -n "$ai_suggestions" && ${#ai_suggestions} -gt 20 ]]; then
+      mkdir -p "$suggestions_dir"
+      echo "$ai_suggestions" > "$morning_suggestions_file" 2>/dev/null || true
+    elif [[ $ai_exit_code -ne 0 ]]; then
+      # AI generation failed - show why (for debugging)
+      if echo "$suggestion_output" | grep -q "Warning:"; then
+        echo "⚠️  AI suggestions unavailable: $(echo "$suggestion_output" | grep "Warning:" | head -1 | sed 's/Warning: //')" >&2
+      elif echo "$suggestion_output" | grep -q "Error:"; then
+        echo "⚠️  AI suggestions unavailable: $(echo "$suggestion_output" | grep "Error:" | head -1 | sed 's/Error: //')" >&2
+      else
+        # Debug: show what we actually got
+        if [[ -n "$suggestion_output" ]]; then
+          echo "⚠️  AI suggestions unavailable (got output but couldn't parse it)" >&2
+          echo "   Debug output: ${suggestion_output:0:200}..." >&2
+        else
+          echo "⚠️  AI suggestions unavailable (no output received)" >&2
+        fi
+      fi
+    elif [[ -n "$suggestion_output" && -z "$ai_suggestions" ]]; then
+      # We got output but it was filtered out - show it anyway for debugging
+      echo "⚠️  AI suggestions filtered out (showing raw output for debugging):" >&2
+      echo "$suggestion_output" | head -10 >&2
+    fi
+  fi
+  
+  # System status
+  echo -e "${BOLD}📊 Quick Status${NC}"
+  echo ""
+  
+  local inbox_count=$(find "$INBOX_PATH" -type f -name "*.md" 2>/dev/null | wc -l | tr -d ' ')
+  local active_tasks=$(find "$TASKS_PATH" -type f -name "*.md" -exec grep -l "^status: active" {} \; 2>/dev/null | wc -l | tr -d ' ')
+  local active_projects=$(find "$PROJECTS_PATH" -type d -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
+  
+  echo "  📥 Inbox: ${inbox_count} item(s)"
+  echo "  ✅ Active tasks: ${active_tasks}"
+  echo "  📁 Active projects: ${active_projects}"
+  echo ""
+  
+  # Show calendar overview for today (full details for review)
+  if command -v gtd-calendar-info &>/dev/null; then
+    echo -e "${BOLD}📅 Today's Calendar${NC}"
+    gtd-calendar-info overview today 2>/dev/null || true
+    echo ""
+  elif [[ -f "$HOME/code/dotfiles/bin/gtd-calendar-info" ]]; then
+    echo -e "${BOLD}📅 Today's Calendar${NC}"
+    "$HOME/code/dotfiles/bin/gtd-calendar-info" overview today 2>/dev/null || true
+    echo ""
+  fi
+  
+  # Habits due
+  if [[ -d "$HABITS_PATH" ]]; then
+    local due_habits=0
+    local habit_list=""
+    for habit_file in "$HABITS_PATH"/*.md; do
+      [[ ! -f "$habit_file" ]] && continue
+      local status=$(grep "^status:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "active")
+      if [[ "$status" == "active" ]]; then
+        local frequency=$(grep "^frequency:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+        local last_completed=$(grep "^last_completed:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+        if [[ "$frequency" == "daily" && "$last_completed" != "$TODAY" ]]; then
+          ((due_habits++))
+          local habit_name=$(grep "^name:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || basename "$habit_file" .md)
+          habit_list="${habit_list}  • ${habit_name}\n"
+        fi
+      fi
+    done
+    
+    if [[ $due_habits -gt 0 ]]; then
+      echo -e "${YELLOW}🔁 Habits Due Today:${NC}"
+      echo ""
+      echo -e "$habit_list"
+    fi
+  fi
+  
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # AI Suggestions based on recent logs (already generated above)
+  echo -e "${BOLD}🤖 AI Suggestions (Based on Recent Logs)${NC}"
+  echo ""
+  
+  # Trim whitespace and check if we have actual content
+  ai_suggestions=$(echo "$ai_suggestions" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  
+  if [[ -n "$ai_suggestions" && ${#ai_suggestions} -gt 5 ]]; then
+    echo -e "${CYAN}$ai_suggestions${NC}"
+    echo ""
+  else
+    echo -e "${YELLOW}  (No suggestions available - try logging more entries)${NC}"
+    echo ""
+    # Debug: Show what we got (if in verbose mode or if GTD_DEBUG is set)
+    if [[ -n "$GTD_DEBUG" || "${VERBOSE:-}" == "1" ]]; then
+      echo "  [Debug: ai_suggestions length: ${#ai_suggestions}, content: ${ai_suggestions:0:100}...]" >&2
+    fi
+  fi
+  
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # Morning questions
+  echo -e "${BOLD}💭 Morning Reflection${NC}"
+  echo ""
+  
+  echo "1. How am I feeling this morning? (energy, mood, readiness)"
+  read -p "   " morning_feeling
+  echo ""
+  
+  echo "2. What are my top 3 priorities for today?"
+  read -p "   Priority 1: " priority1
+  read -p "   Priority 2: " priority2
+  read -p "   Priority 3: " priority3
+  echo ""
+  
+  echo "3. What do I need to accomplish today?"
+  read -p "   " today_goals
+  echo ""
+  
+  echo "4. What might get in my way today? (blockers, distractions)"
+  read -p "   " blockers
+  echo ""
+  
+  echo "5. What am I grateful for today?"
+  read -p "   " gratitude
+  echo ""
+  
+  # Optional weather logging
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo -e "${BOLD}🌤️  Weather Conditions${NC}"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo -e "${CYAN}💡 Tip:${NC} Logging weather helps identify patterns with"
+  echo "   energy levels, mood, and productivity."
+  echo ""
+  read -p "Log current weather? (y/n, default n): " log_weather
+  
+  if [[ "$log_weather" == "y" || "$log_weather" == "Y" ]]; then
+    if command -v gtd-log-weather &>/dev/null; then
+      gtd-log-weather
+    elif [[ -f "$HOME/code/dotfiles/bin/gtd-log-weather" ]]; then
+      "$HOME/code/dotfiles/bin/gtd-log-weather"
+    elif [[ -f "$HOME/code/personal/dotfiles/bin/gtd-log-weather" ]]; then
+      "$HOME/code/personal/dotfiles/bin/gtd-log-weather"
+    else
+      echo "⚠️  Weather logging not available (gtd-log-weather command not found)"
+    fi
+    echo ""
+  fi
+  
+  # Habit check-in
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo -e "${BOLD}🔁 Morning Habits${NC}"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  if [[ -d "$HABITS_PATH" ]]; then
+    local morning_habits=0
+    for habit_file in "$HABITS_PATH"/*.md; do
+      [[ ! -f "$habit_file" ]] && continue
+      local status=$(grep "^status:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "active")
+      if [[ "$status" == "active" ]]; then
+        local time_of_day=$(grep "^time_of_day:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+        if [[ "$time_of_day" == "morning" || -z "$time_of_day" ]]; then
+          local habit_name=$(grep "^name:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || basename "$habit_file" .md)
+          local last_completed=$(grep "^last_completed:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+          
+          if [[ "$last_completed" != "$TODAY" ]]; then
+            ((morning_habits++))
+            echo -n "  Complete '${habit_name}'? (y/n): "
+            read complete_habit
+            if [[ "$complete_habit" == "y" || "$complete_habit" == "Y" ]]; then
+              gtd-habit log "$habit_name" 2>/dev/null || echo "  ✓ Logged: $habit_name"
+            else
+              # User said no - just add a newline for clean output
+              echo ""
+            fi
+          fi
+        fi
+      fi
+    done
+    
+    if [[ $morning_habits -eq 0 ]]; then
+      echo "  No morning habits due"
+      echo ""
+    fi
+  else
+    echo "  No habits defined yet"
+    echo ""
+  fi
+  
+  # Save to daily log
+  local log_file="${DAILY_LOG_DIR}/${TODAY}.md"
+  mkdir -p "$DAILY_LOG_DIR"
+  
+  if [[ ! -f "$log_file" ]]; then
+    echo "# Daily Log - $TODAY" > "$log_file"
+    echo "" >> "$log_file"
+  fi
+  
+  # Use pre-generated AI suggestions for log (already generated at start)
+  local ai_suggestions_log="$ai_suggestions"
+  
+  cat >> "$log_file" <<EOF
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🌅 Morning Check-In - ${NOW}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+How I'm feeling: ${morning_feeling}
+
+Top 3 Priorities:
+1. ${priority1}
+2. ${priority2}
+3. ${priority3}
+
+Today's Goals: ${today_goals}
+
+Potential Blockers: ${blockers}
+
+Gratitude: ${gratitude}
+
+EOF
+
+  if [[ -n "$ai_suggestions_log" ]]; then
+    cat >> "$log_file" <<EOF
+🤖 AI Suggestions:
+${ai_suggestions_log}
+
+EOF
+  fi
+  
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo "✓ Morning check-in saved to daily log"
+  echo ""
+  
+  # Small delay to ensure all output is flushed before showing quick actions
+  sleep 0.1
+  
+  # Queue morning review analysis in background if enabled
+  if [[ "${GTD_INSIGHT_AUTO_SCAN:-true}" == "true" && "${GTD_INSIGHT_SCANNING_ENABLED:-true}" == "true" ]]; then
+    # Queue for background processing using deep analysis worker
+    local PYTHON_CMD=$(gtd_get_mcp_python 2>/dev/null || echo "python3")
+    if command -v "$PYTHON_CMD" &>/dev/null; then
+      "$PYTHON_CMD" <<PYTHON_EOF
+import sys
+import json
+from datetime import datetime
+
+# Add mcp directory to path
+sys.path.insert(0, "$HOME/code/dotfiles/mcp")
+try:
+    from gtd_mcp_server import queue_deep_analysis
+    
+    # Queue morning review analysis
+    context = {
+        "check_in_type": "morning",
+        "date": "$TODAY",
+        "scan_days": ${GTD_INSIGHT_SCAN_DAYS:-7}
+    }
+    status = queue_deep_analysis("morning_review", context)
+    print(f"✓ Morning review analysis queued: {status}", file=sys.stderr)
+except Exception as e:
+    # Fallback to old method if queueing fails
+    import subprocess
+    import os
+    if os.path.exists("$HOME/code/dotfiles/bin/gtd-scan-insights"):
+        subprocess.Popen(["$HOME/code/dotfiles/bin/gtd-scan-insights", "scan", "${GTD_INSIGHT_SCAN_DAYS:-7}", "quiet"])
+PYTHON_EOF
+    fi
+  fi
+  
+  # Check for draft notes from insight scanning
+  if command -v gtd-review-drafts &>/dev/null; then
+    SECOND_BRAIN="${SECOND_BRAIN:-$HOME/Documents/obsidian/Second Brain}"
+    DRAFTS_DIR="${SECOND_BRAIN}/Express/drafts"
+    if [[ -d "$DRAFTS_DIR" ]]; then
+      local draft_count=$(find "$DRAFTS_DIR" -name "*.md" -type f 2>/dev/null | wc -l | tr -d ' ')
+      if [[ $draft_count -gt 0 ]]; then
+        echo ""
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo -e "${BOLD}📝 Draft Notes for Review${NC}"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo ""
+        echo "I created ${draft_count} draft note(s) from your recent daily logs."
+        echo ""
+        echo "These are evergreen insights I detected - review them?"
+        echo ""
+        read -p "Review drafts now? (y/N): " review_drafts
+        
+        if [[ "$review_drafts" == "y" || "$review_drafts" == "Y" ]]; then
+          gtd-review-drafts
+        else
+          echo ""
+          echo "You can review them later with: gtd-review-drafts"
+          echo ""
+        fi
+      fi
+    fi
+  fi
+  
+  # Check for pending suggestions
+  SUGGESTIONS_DIR="${GTD_BASE_DIR}/suggestions"
+  local pending_suggestions_count=0
+  if [[ -d "$SUGGESTIONS_DIR" ]]; then
+    pending_suggestions_count=$(find "$SUGGESTIONS_DIR" -name "*.json" -exec grep -l '"status":\s*"pending"' {} \; 2>/dev/null | wc -l | tr -d ' ')
+  fi
+  
+  # Offer quick actions (ensure clean output, no line numbers or debug info)
+  echo "Quick actions:"
+  echo "  1) Process inbox (${inbox_count} items)"
+  echo "  2) View today's tasks"
+  echo "  3) View habit dashboard"
+  if [[ $pending_suggestions_count -gt 0 ]]; then
+    echo "  4) ⚡ Review high-confidence suggestions ($pending_suggestions_count)"
+    echo "  5) 📋 Review mode - Medium-confidence suggestions"
+    echo "  6) Continue"
+  else
+    echo "  4) ⚡ Review high-confidence suggestions"
+    echo "  5) 📋 Review mode - Medium-confidence suggestions"
+    echo "  6) Continue"
+  fi
+  echo ""
+  read -p "Choose (1-6): " quick_action
+  
+  case "$quick_action" in
+    1)
+      if [[ $inbox_count -gt 0 ]]; then
+        gtd-process
+      else
+        echo "Inbox is empty!"
+      fi
+      ;;
+    2)
+      # Show tasks and then offer to view details
+      local temp_list=$(mktemp)
+      gtd-task list --status=active > "$temp_list" 2>&1
+      cat "$temp_list"
+      
+      # Extract task IDs from the list output
+      local task_ids=()
+      while IFS= read -r line; do
+        if [[ "$line" =~ ^[[:space:]]*ID:[[:space:]]+(.+)$ ]]; then
+          task_ids+=("${BASH_REMATCH[1]}")
+        fi
+      done < "$temp_list"
+      
+      echo ""
+      echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+      echo "📋 Task Actions"
+      echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+      echo ""
+      
+      if [[ ${#task_ids[@]} -gt 0 ]]; then
+        echo "Would you like to view a task in detail?"
+        echo "  Enter task number (1-${#task_ids[@]}) to view in editor"
+        echo "  Or press Enter to continue"
+        echo ""
+        read -p "Task number (or Enter to skip): " task_choice
+        
+        if [[ -n "$task_choice" && "$task_choice" =~ ^[0-9]+$ ]]; then
+          local selected_idx=$((task_choice - 1))
+          if [[ $selected_idx -ge 0 && $selected_idx -lt ${#task_ids[@]} ]]; then
+            local selected_task_id="${task_ids[$selected_idx]}"
+            
+            # Use standardized helper function (DRY - reuse existing helper)
+            local task_file=$(find_task_file "${selected_task_id}")
+            
+            if [[ -n "$task_file" && -f "$task_file" ]]; then
+              echo ""
+              echo "Opening task in editor..."
+              echo "Tip: Press :q to exit (read-only) or :wq to save changes"
+              echo ""
+              gtd_quick_pause
+              
+              # Use vim in read-only mode by default, but allow editing
+              local editor="${EDITOR:-vim}"
+              if command -v "$editor" &>/dev/null; then
+                "$editor" "$task_file"
+              else
+                # Fallback to cat if no editor
+                cat "$task_file"
+                echo ""
+                gtd_quick_pause
+              fi
+            else
+              gtd_feedback error "Could not find task file for: $selected_task_id"
+              gtd_quick_pause
+            fi
+          else
+            gtd_feedback error "Invalid task number. Please select 1-${#task_ids[@]}"
+            gtd_quick_pause
+          fi
+        fi
+      fi
+      
+      rm -f "$temp_list"
+      ;;
+    3)
+      gtd-habit dashboard
+      ;;
+    4)
+      # High-confidence suggestions (one-keystroke)
+      if command -v gtd-smart-suggestions &>/dev/null; then
+        gtd-smart-suggestions immediate
+      elif [[ -f "$HOME/code/dotfiles/bin/gtd-smart-suggestions" ]]; then
+        "$HOME/code/dotfiles/bin/gtd-smart-suggestions" immediate
+      else
+        review_pending_suggestions
+      fi
+      ;;
+    5)
+      # Review mode for medium-confidence
+      if command -v gtd-smart-suggestions &>/dev/null; then
+        gtd-smart-suggestions review
+      elif [[ -f "$HOME/code/dotfiles/bin/gtd-smart-suggestions" ]]; then
+        "$HOME/code/dotfiles/bin/gtd-smart-suggestions" review
+      else
+        review_pending_suggestions
+      fi
+      ;;
+    6|0|"")
+      # Continue/Exit - do nothing
+      ;;
+    *)
+      # Invalid choice - do nothing
+      ;;
+  esac
+  
+  echo ""
+  echo "Have a productive day! 🌅"
+}
+
+# Evening check-in
+evening_checkin() {
+  clear
+  echo ""
+  echo -e "${BOLD}${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+  echo -e "${BOLD}${CYAN}🌙 Evening Check-In - ${TODAY} (${DAY_OF_WEEK})${NC}"
+  echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+  echo ""
+  
+  # Load pre-generated AI suggestions (generated at 3am)
+  # Suggestions are pre-generated nightly so they're ready immediately
+  local suggestions_dir="${GTD_BASE_DIR:-$HOME/Documents/gtd}/checkin_suggestions"
+  local evening_suggestions_file="${suggestions_dir}/evening_${TODAY}.txt"
+  local ai_suggestions=""
+  
+  if [[ -f "$evening_suggestions_file" ]]; then
+    ai_suggestions=$(cat "$evening_suggestions_file" 2>/dev/null)
+    # Check if file is empty or just whitespace
+    if [[ -z "${ai_suggestions// }" ]]; then
+      ai_suggestions=""
+    fi
+  fi
+  
+  # Fallback: Generate suggestions on-demand if pre-generated ones don't exist or are empty
+  if [[ -z "$ai_suggestions" ]]; then
+    # Show thinking timer for AI generation (may take a while)
+    show_thinking_timer "Generating AI suggestions" &
+    local timer_pid=$!
+    
+    # Generate suggestions on-demand
+    ai_suggestions=$(get_ai_suggestions "evening" 3 2>/dev/null)
+    
+    # Stop the thinking timer
+    stop_thinking_timer $timer_pid
+    
+    # Save generated suggestions for future use (even if we just generated them)
+    if [[ -n "$ai_suggestions" && ${#ai_suggestions} -gt 20 ]]; then
+      mkdir -p "$suggestions_dir"
+      echo "$ai_suggestions" > "$evening_suggestions_file" 2>/dev/null || true
+    fi
+  fi
+  
+  # Sync Apple Health data (if available)
+  if command -v gtd-sync-health &>/dev/null || [[ -f "$HOME/code/dotfiles/bin/gtd-sync-health" ]] || [[ -f "$HOME/code/personal/dotfiles/bin/gtd-sync-health" ]]; then
+    echo -e "${CYAN}📊 Syncing Apple Health data...${NC}"
+    if command -v gtd-sync-health &>/dev/null; then
+      gtd-sync-health
+    elif [[ -f "$HOME/code/dotfiles/bin/gtd-sync-health" ]]; then
+      "$HOME/code/dotfiles/bin/gtd-sync-health"
+    elif [[ -f "$HOME/code/personal/dotfiles/bin/gtd-sync-health" ]]; then
+      "$HOME/code/personal/dotfiles/bin/gtd-sync-health"
+    fi
+    echo ""
+  fi
+  
+  # AI Suggestions based on recent logs (already generated above)
+  echo -e "${BOLD}🤖 AI Suggestions (Based on Recent Logs)${NC}"
+  echo ""
+  
+  if [[ -n "$ai_suggestions" ]]; then
+    echo -e "${CYAN}$ai_suggestions${NC}"
+    echo ""
+  else
+    echo -e "${YELLOW}  (No suggestions available - try logging more entries)${NC}"
+    echo ""
+  fi
+  
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # Evening questions
+  echo -e "${BOLD}💭 Evening Reflection${NC}"
+  echo ""
+  
+  echo "1. What did I accomplish today?"
+  read -p "   " accomplishments
+  echo ""
+  
+  echo "2. What went well today?"
+  read -p "   " went_well
+  echo ""
+  
+  echo "3. What could have gone better?"
+  read -p "   " could_improve
+  echo ""
+  
+  echo "4. Did I complete my top priorities?"
+  read -p "   " priorities_completed
+  echo ""
+  
+  echo "5. What am I grateful for today?"
+  read -p "   " evening_gratitude
+  echo ""
+  
+  echo "6. What did I learn today?"
+  read -p "   " learned
+  echo ""
+  
+  # Habit check-in
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo -e "${BOLD}🔁 Evening Habits${NC}"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  if [[ -d "$HABITS_PATH" ]]; then
+    local evening_habits=0
+    for habit_file in "$HABITS_PATH"/*.md; do
+      [[ ! -f "$habit_file" ]] && continue
+      local status=$(grep "^status:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "active")
+      if [[ "$status" == "active" ]]; then
+        local time_of_day=$(grep "^time_of_day:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+        if [[ "$time_of_day" == "evening" || -z "$time_of_day" ]]; then
+          local habit_name=$(grep "^name:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || basename "$habit_file" .md)
+          local last_completed=$(grep "^last_completed:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+          
+          if [[ "$last_completed" != "$TODAY" ]]; then
+            ((evening_habits++))
+            echo -n "  Complete '${habit_name}'? (y/n): "
+            read complete_habit
+            if [[ "$complete_habit" == "y" || "$complete_habit" == "Y" ]]; then
+              gtd-habit log "$habit_name" 2>/dev/null || echo "  ✓ Logged: $habit_name"
+            fi
+            echo ""
+          fi
+        fi
+      fi
+    done
+    
+    if [[ $evening_habits -eq 0 ]]; then
+      echo "  No evening habits due"
+      echo ""
+    fi
+  else
+    echo "  No habits defined yet"
+    echo ""
+  fi
+  
+  # Review areas
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo -e "${BOLD}🎯 Areas Check${NC}"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo "Which areas got attention today?"
+  echo ""
+  
+  # List active areas
+  local areas=()
+  local area_names=()
+  local area_display_names=()
+  
+  if [[ -d "$AREAS_PATH" ]]; then
+    while IFS= read -r area_file; do
+      [[ ! -f "$area_file" ]] && continue
+      
+      local status=$(grep "^status:" "$area_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "active")
+      if [[ "$status" == "active" ]]; then
+        local area_name=$(basename "$area_file" .md)
+        local display_name=$(echo "$area_name" | tr '-' ' ' | sed 's/\b\(.\)/\u\1/g')
+        
+        areas+=("$area_file")
+        area_names+=("$area_name")
+        area_display_names+=("$display_name")
+      fi
+    done < <(find "$AREAS_PATH" -type f -name "*.md" 2>/dev/null | sort)
+  fi
+  
+  local selected_areas=()
+  
+  if [[ ${#areas[@]} -eq 0 ]]; then
+    echo "  No active areas defined yet."
+    echo "  Create one with: gtd-area create <name>"
+    echo ""
+    read -p "  Enter areas manually (or press Enter to skip): " areas_attention
+  else
+    # Show area list with numbers
+    local i=1
+    for display_name in "${area_display_names[@]}"; do
+      echo "  [$i] $display_name"
+      ((i++))
+    done
+    echo "  [a] All areas"
+    echo "  [n] None / Skip"
+    echo "  [m] Manual entry"
+    echo ""
+    
+    read -p "  Select areas (comma-separated numbers, e.g., 1,3,5): " area_selection
+    
+    if [[ -z "$area_selection" || "$area_selection" == "n" || "$area_selection" == "N" ]]; then
+      areas_attention=""
+    elif [[ "$area_selection" == "a" || "$area_selection" == "A" ]]; then
+      # Select all areas
+      selected_areas=("${area_display_names[@]}")
+      local old_ifs="$IFS"
+      IFS=', '
+      areas_attention="${selected_areas[*]}"
+      IFS="$old_ifs"
+    elif [[ "$area_selection" == "m" || "$area_selection" == "M" ]]; then
+      # Manual entry
+      read -p "  Enter areas manually: " areas_attention
+    else
+      # Parse comma-separated numbers
+      IFS=',' read -ra selections <<< "$area_selection"
+      for sel in "${selections[@]}"; do
+        sel=$(echo "$sel" | tr -d '[:space:]')
+        if [[ "$sel" =~ ^[0-9]+$ ]]; then
+          local idx=$((sel - 1))
+          if [[ $idx -ge 0 && $idx -lt ${#area_display_names[@]} ]]; then
+            selected_areas+=("${area_display_names[$idx]}")
+          fi
+        fi
+      done
+      
+      if [[ ${#selected_areas[@]} -gt 0 ]]; then
+        local old_ifs="$IFS"
+        IFS=', '
+        areas_attention="${selected_areas[*]}"
+        IFS="$old_ifs"
+      else
+        areas_attention=""
+      fi
+    fi
+  fi
+  
+  echo ""
+  
+  # Tomorrow preview
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo -e "${BOLD}📅 Tomorrow Preview${NC}"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo "What's important for tomorrow?"
+  read -p "   " tomorrow_preview
+  echo ""
+  
+  # Save to daily log
+  local log_file="${DAILY_LOG_DIR}/${TODAY}.md"
+  mkdir -p "$DAILY_LOG_DIR"
+  
+  if [[ ! -f "$log_file" ]]; then
+    echo "# Daily Log - $TODAY" > "$log_file"
+    echo "" >> "$log_file"
+  fi
+  
+  # Use pre-generated AI suggestions for log (already generated at start)
+  local ai_suggestions_log="$ai_suggestions"
+  
+  cat >> "$log_file" <<EOF
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🌙 Evening Check-In - ${NOW}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Accomplishments: ${accomplishments}
+
+What Went Well: ${went_well}
+
+Could Improve: ${could_improve}
+
+Priorities Completed: ${priorities_completed}
+
+Gratitude: ${evening_gratitude}
+
+Learned: ${learned}
+
+Areas Attention: ${areas_attention}
+
+Tomorrow Preview: ${tomorrow_preview}
+
+EOF
+
+  if [[ -n "$ai_suggestions_log" ]]; then
+    cat >> "$log_file" <<EOF
+🤖 AI Suggestions:
+${ai_suggestions_log}
+
+EOF
+  fi
+  
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo "✓ Evening check-in saved to daily log"
+  echo ""
+  
+  # Queue evening review analysis in background if enabled
+  if [[ "${GTD_INSIGHT_AUTO_SCAN:-true}" == "true" && "${GTD_INSIGHT_SCANNING_ENABLED:-true}" == "true" ]]; then
+    # Queue for background processing using deep analysis worker
+    local PYTHON_CMD=$(gtd_get_mcp_python 2>/dev/null || echo "python3")
+    if command -v "$PYTHON_CMD" &>/dev/null; then
+      "$PYTHON_CMD" <<PYTHON_EOF
+import sys
+import json
+from datetime import datetime
+
+# Add mcp directory to path
+sys.path.insert(0, "$HOME/code/dotfiles/mcp")
+try:
+    from gtd_mcp_server import queue_deep_analysis
+    
+    # Queue evening review analysis
+    context = {
+        "check_in_type": "evening",
+        "date": "$TODAY",
+        "scan_days": ${GTD_INSIGHT_SCAN_DAYS:-7}
+    }
+    status = queue_deep_analysis("evening_review", context)
+    print(f"✓ Evening review analysis queued: {status}", file=sys.stderr)
+except Exception as e:
+    # Fallback to old method if queueing fails
+    import subprocess
+    import os
+    if os.path.exists("$HOME/code/dotfiles/bin/gtd-scan-insights"):
+        subprocess.Popen(["$HOME/code/dotfiles/bin/gtd-scan-insights", "scan", "${GTD_INSIGHT_SCAN_DAYS:-7}", "quiet"])
+PYTHON_EOF
+    fi
+  fi
+  
+  # Check for pending suggestions
+  SUGGESTIONS_DIR="${GTD_BASE_DIR}/suggestions"
+  local pending_suggestions_count=0
+  if [[ -d "$SUGGESTIONS_DIR" ]]; then
+    pending_suggestions_count=$(find "$SUGGESTIONS_DIR" -name "*.json" -exec grep -l '"status":\s*"pending"' {} \; 2>/dev/null | wc -l | tr -d ' ')
+  fi
+  
+  # Offer quick actions
+  echo "Quick actions:"
+  echo "  1) Review today's log"
+  echo "  2) View habit dashboard"
+  echo "  3) Plan tomorrow"
+  if [[ $pending_suggestions_count -gt 0 ]]; then
+    echo "  4) ⚡ Review high-confidence suggestions ($pending_suggestions_count)"
+    echo "  5) 📋 Review mode - Medium-confidence suggestions"
+    echo "  6) Continue"
+  else
+    echo "  4) ⚡ Review high-confidence suggestions"
+    echo "  5) 📋 Review mode - Medium-confidence suggestions"
+    echo "  6) Continue"
+  fi
+  echo ""
+  read -p "Choose (1-6): " quick_action
+  
+  case "$quick_action" in
+    1)
+      gtd-log view "$TODAY"
+      ;;
+    2)
+      gtd-habit dashboard
+      ;;
+    3)
+      echo ""
+      echo "Tomorrow is: $($DATE_CMD -v+1d +"%A, %B %d" 2>/dev/null || $DATE_CMD -d "tomorrow" +"%A, %B %d" 2>/dev/null || echo "Tomorrow")"
+      echo ""
+      echo "What do you want to accomplish tomorrow?"
+      read tomorrow_plan
+      if [[ -n "$tomorrow_plan" ]]; then
+        local tomorrow=$($DATE_CMD -v+1d +"%Y-%m-%d" 2>/dev/null || $DATE_CMD -d "tomorrow" +"%Y-%m-%d" 2>/dev/null || echo "")
+        local tomorrow_log="${DAILY_LOG_DIR}/${tomorrow}.md"
+        mkdir -p "$DAILY_LOG_DIR"
+        if [[ ! -f "$tomorrow_log" ]]; then
+          echo "# Daily Log - $tomorrow" > "$tomorrow_log"
+          echo "" >> "$tomorrow_log"
+        fi
+        echo "📅 Planned: $tomorrow_plan" >> "$tomorrow_log"
+        echo "✓ Saved to tomorrow's log"
+      fi
+      ;;
+    4)
+      review_pending_suggestions
+      ;;
+    5)
+      # Review mode for medium-confidence
+      if command -v gtd-smart-suggestions &>/dev/null; then
+        gtd-smart-suggestions review
+      elif [[ -f "$HOME/code/dotfiles/bin/gtd-smart-suggestions" ]]; then
+        "$HOME/code/dotfiles/bin/gtd-smart-suggestions" review
+      else
+        review_pending_suggestions
+      fi
+      ;;
+    6|0|"")
+      # Continue/Exit - do nothing
+      ;;
+    *)
+      # Invalid choice - do nothing
+      ;;
+  esac
+  
+  echo ""
+  echo "Rest well! 🌙"
+}
+
+# Show usage
+show_usage() {
+  cat <<EOF
+Usage: gtd-checkin [morning|evening]
+
+Commands:
+  morning              Morning check-in (default if no time specified)
+  evening              Evening check-in
+  help                 Show this help
+
+Examples:
+  gtd-checkin          # Morning check-in (default)
+  gtd-checkin morning  # Morning check-in
+  gtd-checkin evening  # Evening check-in
+
+The check-in process helps you:
+  • Reflect on your day
+  • Set priorities
+  • Track habits
+  • Review areas
+  • Plan ahead
+
+All check-ins are automatically saved to your daily log.
+
+EOF
+}
+
+# Auto-detect time of day
+auto_detect_time() {
+  local hour=$($DATE_CMD +"%H" 2>/dev/null || echo "12")
+  hour=$((10#$hour))  # Force base 10 interpretation
+  
+  if [[ $hour -ge 5 && $hour -lt 12 ]]; then
+    echo "morning"
+  elif [[ $hour -ge 12 && $hour -lt 17 ]]; then
+    echo "afternoon"
+  elif [[ $hour -ge 17 && $hour -lt 21 ]]; then
+    echo "evening"
+  else
+    echo "evening"  # Default to evening for late night
+  fi
+}
+
+# Main command handler
+case "${1:-}" in
+  morning|am)
+    set +e  # Don't exit on errors - allow check-in to complete even if some parts fail
+    morning_checkin
+    exit_code=$?
+    set -e
+    exit $exit_code
+    ;;
+  evening|pm|night)
+    set +e  # Don't exit on errors
+    evening_checkin
+    exit_code=$?
+    set -e
+    exit $exit_code
+    ;;
+  help|--help|-h)
+    show_usage
+    ;;
+  "")
+    # Auto-detect based on time
+    time_of_day="$(auto_detect_time)"
+    if [[ "$time_of_day" == "morning" ]]; then
+      set +e  # Don't exit on errors
+      morning_checkin
+      exit_code=$?
+      set -e
+      exit $exit_code
+    else
+      echo ""
+      echo "What type of check-in?"
+      echo "  1) Morning"
+      echo "  2) Evening"
+      echo ""
+      read -p "Choose (1-2): " choice
+      case "$choice" in
+        1) 
+          set +e
+          morning_checkin
+          exit_code=$?
+          set -e
+          exit $exit_code
+          ;;
+        2) 
+          set +e
+          evening_checkin
+          exit_code=$?
+          set -e
+          exit $exit_code
+          ;;
+        *) 
+          set +e
+          morning_checkin
+          exit_code=$?
+          set -e
+          exit $exit_code
+          ;;
+      esac
+    fi
+    ;;
+  *)
+    echo "Unknown command: $1"
+    echo ""
+    show_usage
+    exit 1
+    ;;
+esac
+

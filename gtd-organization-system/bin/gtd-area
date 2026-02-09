@@ -1,0 +1,1017 @@
+#!/bin/bash
+# GTD Area Command - Areas of responsibility management
+
+# Source common GTD helpers
+GTD_COMMON="$HOME/code/dotfiles/bin/gtd-common.sh"
+if [[ ! -f "$GTD_COMMON" && -f "$HOME/code/personal/dotfiles/bin/gtd-common.sh" ]]; then
+  GTD_COMMON="$HOME/code/personal/dotfiles/bin/gtd-common.sh"
+fi
+if [[ -f "$GTD_COMMON" ]]; then
+  source "$GTD_COMMON"
+else
+  echo "Warning: gtd-common.sh not found. Some features may not work." >&2
+fi
+
+# Additional paths (TASKS_PATH, ARCHIVE_PATH already set by init_gtd_paths in gtd-common.sh)
+# Only create directories if needed
+ARCHIVE_PATH="${ARCHIVE_PATH:-${GTD_BASE_DIR}/${GTD_ARCHIVE_DIR:-6-archive}}"
+mkdir -p "$AREAS_PATH" "$ARCHIVE_PATH"
+
+TODAY=$(gtd_get_today)
+NOW=$(gtd_get_current_time)
+
+# Use common frontmatter helper (aliased for backward compatibility)
+alias get_frontmatter_value='gtd_get_frontmatter_value'
+
+# Define wrapper function (aliases don't always work in subshells)
+get_frontmatter_value() {
+  gtd_get_frontmatter_value "$@"
+}
+
+# Update frontmatter value
+update_frontmatter_value() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+  
+  if grep -q "^${key}:" "$file" 2>/dev/null; then
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+      sed -i '' "s/^${key}:.*/${key}: ${value}/" "$file"
+    else
+      sed -i "s/^${key}:.*/${key}: ${value}/" "$file"
+    fi
+  else
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+      sed -i '' "/^---$/a\\
+${key}: ${value}
+" "$file"
+    else
+      sed -i "/^---$/a\\${key}: ${value}" "$file"
+    fi
+  fi
+}
+
+# Create area
+create_area() {
+  local area_name="$*"
+  if [[ -z "$area_name" ]]; then
+    read -p "Area name: " area_name
+  fi
+  
+  area_name=$(echo "$area_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  local area_file="${AREAS_PATH}/${area_name}.md"
+  
+  if [[ -f "$area_file" ]]; then
+    echo "⚠️  Area already exists: $area_name"
+    exit 1
+  fi
+  
+  # Get description
+  read -p "Description: " description
+  
+  # Create area file
+  cat > "$area_file" <<EOF
+---
+type: area
+status: active
+created: ${TODAY}T${NOW}
+area: ${area_name}
+tags: []
+---
+
+# ${area_name}
+
+## Description
+${description}
+
+## Goals
+
+
+## Current Focus
+
+
+## Projects in this Area
+
+
+## Tasks in this Area
+
+
+## Notes
+
+
+EOF
+  
+  echo "✓ Created area: $area_name"
+  echo "  File: $area_file"
+}
+
+# List areas
+list_areas() {
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "📂 Areas of Responsibility"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  local areas=($(find "$AREAS_PATH" -type f -name "*.md" 2>/dev/null))
+  local count=${#areas[@]}
+  
+  if [[ $count -eq 0 ]]; then
+    echo "No areas defined yet."
+    echo ""
+    echo "Create one with: gtd-area create <name>"
+    return
+  fi
+  
+  for area_file in "${areas[@]}"; do
+    local area_name=$(basename "$area_file" .md)
+    local status=$(get_frontmatter_value "$area_file" "status")
+    local created=$(get_frontmatter_value "$area_file" "created")
+    local description=$(get_frontmatter_value "$area_file" "description")
+    
+    # Count related projects and tasks
+    local project_count=0
+    local task_count=0
+    
+    # Count projects with this area
+    if [[ -d "$PROJECTS_PATH" ]]; then
+      while IFS= read -r project_dir; do
+        local readme="${project_dir}/README.md"
+        if [[ -f "$readme" ]]; then
+          local project_area=$(get_frontmatter_value "$readme" "area")
+          if [[ "$project_area" == "$area_name" ]]; then
+            ((project_count++))
+          fi
+        fi
+      done < <(find "$PROJECTS_PATH" -type d -mindepth 1 -maxdepth 1 2>/dev/null)
+    fi
+    
+    # Count tasks with this area
+    if [[ -d "$TASKS_PATH" ]]; then
+      while IFS= read -r task_file; do
+        local task_area=$(get_frontmatter_value "$task_file" "area")
+        if [[ "$task_area" == "$area_name" ]]; then
+          ((task_count++))
+        fi
+      done < <(find "$TASKS_PATH" -type f -name "*.md" 2>/dev/null)
+    fi
+    
+    echo "[$area_name]"
+    echo "  Status: $status | Created: $created"
+    if [[ -n "$description" ]]; then
+      echo "  Description: $description"
+    fi
+    echo "  Projects: $project_count | Tasks: $task_count"
+    echo ""
+  done
+  
+  echo "Total: $count area(s)"
+}
+
+# View area
+view_area() {
+  local area_name="$1"
+  if [[ -z "$area_name" ]]; then
+    echo "Usage: gtd-area view <area-name>"
+    exit 1
+  fi
+  
+  area_name=$(echo "$area_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  local area_file="${AREAS_PATH}/${area_name}.md"
+  
+  if [[ ! -f "$area_file" ]]; then
+    echo "❌ Area not found: $area_name"
+    exit 1
+  fi
+  
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "📂 Area: $area_name"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # Show area file
+  cat "$area_file"
+  echo ""
+  
+  # Show related projects
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "📁 Related Projects"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  local project_found=false
+  if [[ -d "$PROJECTS_PATH" ]]; then
+    while IFS= read -r project_dir; do
+      local readme="${project_dir}/README.md"
+      if [[ -f "$readme" ]]; then
+        local project_area=$(get_frontmatter_value "$readme" "area")
+        if [[ "$project_area" == "$area_name" ]]; then
+          project_found=true
+          local project_name=$(basename "$project_dir")
+          local project_status=$(get_frontmatter_value "$readme" "status")
+          echo "  • $project_name (status: $project_status)"
+        fi
+      fi
+    done < <(find "$PROJECTS_PATH" -type d -mindepth 1 -maxdepth 1 2>/dev/null)
+  fi
+  
+  if [[ "$project_found" == "false" ]]; then
+    echo "  No projects in this area"
+  fi
+  echo ""
+  
+  # Show related tasks
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "📋 Related Tasks"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  local task_found=false
+  if [[ -d "$TASKS_PATH" ]]; then
+    while IFS= read -r task_file; do
+      local task_area=$(get_frontmatter_value "$task_file" "area")
+      if [[ "$task_area" == "$area_name" ]]; then
+        task_found=true
+        local task_name=$(head -20 "$task_file" | grep "^# " | head -1 | sed 's/^# //')
+        local task_status=$(get_frontmatter_value "$task_file" "status")
+        local task_context=$(get_frontmatter_value "$task_file" "context")
+        echo "  • $task_name (status: $task_status, context: $task_context)"
+      fi
+    done < <(find "$TASKS_PATH" -type f -name "*.md" 2>/dev/null)
+  fi
+  
+  if [[ "$task_found" == "false" ]]; then
+    echo "  No tasks in this area"
+  fi
+  echo ""
+}
+
+# Add task to area
+add_task_to_area() {
+  local area_name="$1"
+  shift
+  local task_desc="$*"
+  
+  if [[ -z "$area_name" || -z "$task_desc" ]]; then
+    echo "Usage: gtd-area add-task <area-name> <task-description>"
+    exit 1
+  fi
+  
+  area_name=$(echo "$area_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  local area_file="${AREAS_PATH}/${area_name}.md"
+  
+  if [[ ! -f "$area_file" ]]; then
+    echo "❌ Area not found: $area_name"
+    exit 1
+  fi
+  
+  # Use gtd-task to create the task, then assign to area
+  local timestamp=$(date +"%Y%m%d%H%M%S")
+  local filename="${timestamp}-task.md"
+  local filepath="${TASKS_PATH}/${filename}"
+  
+  mkdir -p "$TASKS_PATH"
+  
+  read -p "Context (home/office/computer/phone/errands): " context
+  read -p "Energy level (low/medium/high/creative/administrative): " energy
+  
+  cat > "$filepath" <<EOF
+---
+type: task
+status: active
+created: ${TODAY}T${NOW}
+area: ${area_name}
+context: ${context:-computer}
+energy: ${energy:-medium}
+tags: []
+---
+
+# ${task_desc}
+
+## Next Action
+${task_desc}
+
+## Notes
+
+
+EOF
+  
+  echo "✓ Added task to area: $area_name"
+  echo "  Task: $task_desc"
+  echo "  File: $filepath"
+}
+
+# Add project to area
+add_project_to_area() {
+  local area_name="$1"
+  shift
+  local project_name="$*"
+  
+  if [[ -z "$area_name" || -z "$project_name" ]]; then
+    echo "Usage: gtd-area add-project <area-name> <project-name>"
+    exit 1
+  fi
+  
+  area_name=$(echo "$area_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  local area_file="${AREAS_PATH}/${area_name}.md"
+  
+  if [[ ! -f "$area_file" ]]; then
+    echo "❌ Area not found: $area_name"
+    exit 1
+  fi
+  
+  # Create project and assign to area
+  project_name=$(echo "$project_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  local project_dir="${PROJECTS_PATH}/${project_name}"
+  
+  if [[ -d "$project_dir" ]]; then
+    # Project exists, just assign area
+    local readme="${project_dir}/README.md"
+    if [[ -f "$readme" ]]; then
+      update_frontmatter_value "$readme" "area" "$area_name"
+      echo "✓ Assigned existing project to area: $area_name"
+    fi
+  else
+    # Create new project
+    mkdir -p "$project_dir"
+    cat > "${project_dir}/README.md" <<EOF
+---
+type: project
+status: active
+created: ${TODAY}T${NOW}
+project: ${project_name}
+area: ${area_name}
+tags: []
+---
+
+# ${project_name}
+
+## Description
+
+
+## Goals
+
+
+## Next Actions
+
+
+## Tasks
+
+EOF
+    echo "✓ Created project in area: $area_name"
+    echo "  Project: $project_name"
+    echo "  Location: $project_dir"
+  fi
+}
+
+# Add note to area (creates note file in notes/ subdirectory)
+add_note_to_area() {
+  local area_name="$1"
+  shift
+  local note_title="$*"
+  
+  if [[ -z "$area_name" ]]; then
+    echo "❌ Area name required"
+    echo "Usage: gtd-area add-note <area-name> [note-title]"
+    echo ""
+    echo "Examples:"
+    echo "  gtd-area add-note health \"Medication Schedule\""
+    echo "  gtd-area add-note health  # Interactive mode - prompts for title"
+    exit 1
+  fi
+  
+  area_name=$(echo "$area_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  local area_file="${AREAS_PATH}/${area_name}.md"
+  
+  # Try to find the area file - first try as slug, then search by display name
+  if [[ ! -f "$area_file" ]]; then
+    while IFS= read -r file; do
+      local display_name=$(get_frontmatter_value "$file" "name")
+      if [[ -z "$display_name" ]]; then
+        display_name=$(basename "$file" .md)
+      fi
+      if [[ "$display_name" == "$area_name" ]] || [[ "$display_name" == *"$area_name"* ]] || [[ "$area_name" == *"$display_name"* ]]; then
+        area_file="$file"
+        area_name=$(basename "$file" .md)
+        break
+      fi
+    done < <(find "$AREAS_PATH" -type f -name "*.md" 2>/dev/null)
+  fi
+  
+  if [[ ! -f "$area_file" ]]; then
+    echo "❌ Area not found: $area_name"
+    exit 1
+  fi
+  
+  # Create notes directory for this area
+  # Note: area file is area-name.md, notes go in area-name/notes/
+  local area_base=$(basename "$area_file" .md)
+  local area_dir="${AREAS_PATH}/${area_base}"
+  local notes_dir="${area_dir}/notes"
+  mkdir -p "$notes_dir"
+  
+  # Get note title
+  if [[ -z "$note_title" ]]; then
+    echo -n "Note title: "
+    read note_title
+    if [[ -z "$note_title" ]]; then
+      echo "❌ Note title required"
+      exit 1
+    fi
+  fi
+  
+  # Create sanitized filename
+  local timestamp=$(date +"%Y%m%d%H%M%S")
+  local sanitized_title=$(echo "$note_title" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g' | sed 's/--*/-/g' | sed 's/^-\|-$//g')
+  local note_filename="${timestamp}-${sanitized_title}.md"
+  local note_file="${notes_dir}/${note_filename}"
+  
+  # Check if note already exists
+  if [[ -f "$note_file" ]]; then
+    echo "⚠️  Note already exists: $note_file"
+    read -p "Create anyway with new timestamp? (y/N): " create_anyway
+    if [[ ! "$create_anyway" =~ ^[Yy]$ ]]; then
+      echo "Cancelled."
+      exit 0
+    fi
+    timestamp=$(date +"%Y%m%d%H%M%S")
+    note_filename="${timestamp}-${sanitized_title}.md"
+    note_file="${notes_dir}/${note_filename}"
+  fi
+  
+  # Create the note file
+  local created_time=$(date +"%Y-%m-%d %H:%M")
+  cat > "$note_file" <<EOF
+---
+type: note
+area: ${area_name}
+created: ${TODAY}T${NOW}
+tags: []
+---
+
+# ${note_title}
+
+Created: ${created_time}
+
+## Content
+
+
+
+## Links
+- Related to: 
+
+## Tags
+#area-note #${area_name}
+
+EOF
+  
+  # Add link to note in the area's Notes section
+  local temp_file=$(mktemp)
+  local notes_section_found=false
+  local relative_note_path="${area_base}/notes/${note_filename}"
+  local note_link="[[${note_title}]] (${relative_note_path})"
+  
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    # Check if we're at the Notes section header
+    if [[ "$line" == "## Notes" ]]; then
+      notes_section_found=true
+      echo "$line" >> "$temp_file"
+      echo "" >> "$temp_file"
+      echo "- ${note_link}" >> "$temp_file"
+      continue
+    fi
+    
+    echo "$line" >> "$temp_file"
+  done < "$area_file"
+  
+  # If Notes section wasn't found, add it at the end
+  if [[ "$notes_section_found" == "false" ]]; then
+    echo "" >> "$temp_file"
+    echo "## Notes" >> "$temp_file"
+    echo "" >> "$temp_file"
+    echo "- ${note_link}" >> "$temp_file"
+    echo "" >> "$temp_file"
+  fi
+  
+  mv "$temp_file" "$area_file"
+  
+  echo "✓ Created note for area: $area_name"
+  echo "  Title: $note_title"
+  echo "  File: $note_file"
+  echo "  Linked in area file"
+  
+  # Optionally open the note in editor
+  if command -v ${EDITOR:-vim} &>/dev/null; then
+    read -p "Open note in editor? (y/N): " open_editor
+    if [[ "$open_editor" =~ ^[Yy]$ ]]; then
+      ${EDITOR:-vim} "$note_file"
+    fi
+  fi
+}
+
+# Review area
+review_area() {
+  local area_name="$1"
+  if [[ -z "$area_name" ]]; then
+    echo "Usage: gtd-area review <area-name>"
+    exit 1
+  fi
+  
+  area_name=$(echo "$area_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  local area_file="${AREAS_PATH}/${area_name}.md"
+  
+  if [[ ! -f "$area_file" ]]; then
+    echo "❌ Area not found: $area_name"
+    exit 1
+  fi
+  
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "📂 Area Review: $area_name"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  # Review questions
+  echo "1. How is this area doing overall?"
+  read -p "   " area_status
+  echo ""
+  
+  echo "2. What needs attention in this area?"
+  read -p "   " area_attention
+  echo ""
+  
+  echo "3. What are the current priorities?"
+  read -p "   " area_priorities
+  echo ""
+  
+  echo "4. What's blocking progress?"
+  read -p "   " area_blockers
+  echo ""
+  
+  # Append to area file
+  cat >> "$area_file" <<EOF
+
+## Review - ${TODAY}
+
+### Overall Status
+${area_status}
+
+### Needs Attention
+${area_attention}
+
+### Current Priorities
+${area_priorities}
+
+### Blockers
+${area_blockers}
+
+EOF
+  
+  echo "✓ Review added to area: $area_name"
+}
+
+# Update area description
+update_area() {
+  local area_name="$1"
+  shift
+  local new_description="$*"
+  
+  if [[ -z "$area_name" ]]; then
+    echo "❌ Area name required"
+    echo "Usage: gtd-area update <area-name> <new-description>"
+    exit 1
+  fi
+  
+  if [[ -z "$new_description" ]]; then
+    echo "❌ Description required"
+    echo "Usage: gtd-area update <area-name> <new-description>"
+    exit 1
+  fi
+  
+  # Try to find the area file - first try as slug, then search by display name
+  local area_file=""
+  local area_slug=$(echo "$area_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  area_file="${AREAS_PATH}/${area_slug}.md"
+  
+  # If not found as slug, search by display name
+  if [[ ! -f "$area_file" ]]; then
+    while IFS= read -r file; do
+      local display_name=$(get_frontmatter_value "$file" "name")
+      if [[ -z "$display_name" ]]; then
+        display_name=$(basename "$file" .md)
+      fi
+      if [[ "$display_name" == "$area_name" ]] || [[ "$display_name" == *"$area_name"* ]] || [[ "$area_name" == *"$display_name"* ]]; then
+        area_file="$file"
+        break
+      fi
+    done < <(find "$AREAS_PATH" -type f -name "*.md" 2>/dev/null)
+  fi
+  
+  if [[ ! -f "$area_file" ]]; then
+    echo "❌ Area not found: $area_name"
+    echo "   Searched as slug: ${area_slug}.md"
+    exit 1
+  fi
+  
+  # Update the description section in the markdown file
+  # Find "## Description" and replace content until next "##" section
+  local temp_file=$(mktemp)
+  local in_description=false
+  
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    # Check if this is the Description section header
+    if [[ "$line" == "## Description" ]]; then
+      in_description=true
+      echo "$line" >> "$temp_file"
+      echo "$new_description" >> "$temp_file"
+      continue
+    fi
+    
+    # If we're in the description section, skip old content until next section
+    if [[ "$in_description" == "true" ]]; then
+      # Check if we hit the next section header
+      if [[ "$line" =~ ^##[[:space:]] ]]; then
+        in_description=false
+        echo "" >> "$temp_file"
+        echo "$line" >> "$temp_file"
+      fi
+      # Otherwise, skip the old description content
+      continue
+    fi
+    
+    # Normal line - copy as-is
+    echo "$line" >> "$temp_file"
+  done < "$area_file"
+  
+  # Ensure file ends with newline
+  echo "" >> "$temp_file"
+  
+  mv "$temp_file" "$area_file"
+  
+  echo "✓ Updated area: $area_name"
+  echo "  New description: $new_description"
+}
+
+# Review all areas systematically
+review_all_areas() {
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "🎯 Comprehensive Area Review"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  local areas=($(find "$AREAS_PATH" -type f -name "*.md" 2>/dev/null | sort))
+  local area_count=${#areas[@]}
+  
+  if [[ $area_count -eq 0 ]]; then
+    echo "No areas defined yet."
+    echo ""
+    echo "Would you like to create starter areas?"
+    read -p "  (y/n): " create_areas
+    if [[ "$create_areas" == "y" || "$create_areas" == "Y" ]]; then
+      if command -v gtd-area-starter &>/dev/null; then
+        gtd-area-starter
+      else
+        echo "Run: gtd-area create \"Area Name\""
+      fi
+    fi
+    return 0
+  fi
+  
+  echo "Reviewing ${area_count} area(s) of responsibility..."
+  echo ""
+  echo "For each area, consider:"
+  echo "  ✓ Is it still relevant?"
+  echo "  ✓ Does it need regular attention?"
+  echo "  ✓ Are standards being met?"
+  echo "  ✓ Should it be archived or merged?"
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  local areas_to_archive=()
+  local areas_to_merge=()
+  local areas_needing_attention=()
+  
+  for area_file in "${areas[@]}"; do
+    local area_name=$(basename "$area_file" .md | tr '-' ' ' | sed 's/\b\(.\)/\u\1/g')
+    local area_slug=$(basename "$area_file" .md)
+    local status=$(grep "^status:" "$area_file" 2>/dev/null | head -1 | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "active")
+    local last_review=$(grep "^## Review -" "$area_file" 2>/dev/null | tail -1 | sed 's/^## Review - //' || echo "Never")
+    
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "📂 ${area_name}"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    echo "Status: ${status}"
+    echo "Last reviewed: ${last_review}"
+    echo ""
+    
+    # Show related projects and tasks
+    local project_count=0
+    local task_count=0
+    
+    if [[ -d "$PROJECTS_PATH" ]]; then
+      project_count=$(find "$PROJECTS_PATH" -type f -name "README.md" -exec grep -l "area: ${area_slug}" {} \; 2>/dev/null | wc -l | tr -d ' ')
+    fi
+    
+    if [[ -d "$TASKS_PATH" ]]; then
+      task_count=$(find "$TASKS_PATH" -type f -name "*.md" -exec grep -l "area: ${area_slug}" {} \; 2>/dev/null | wc -l | tr -d ' ')
+    fi
+    
+    echo "Related items:"
+    echo "  • Projects: ${project_count}"
+    echo "  • Tasks: ${task_count}"
+    echo ""
+    
+    # Review questions
+    echo "1. Is this area still relevant to your life? (y/n/archive)"
+    read -p "   " is_relevant
+    echo ""
+    
+    if [[ "$is_relevant" == "archive" || "$is_relevant" == "a" ]]; then
+      areas_to_archive+=("$area_slug")
+      echo "   → Marked for archiving"
+    elif [[ "$is_relevant" == "n" || "$is_relevant" == "no" ]]; then
+      echo "2. Should it be merged with another area? (y/n)"
+      read -p "   " should_merge
+      if [[ "$should_merge" == "y" || "$should_merge" == "Y" ]]; then
+        echo "   Which area should it merge with?"
+        echo ""
+        if [[ -d "$AREAS_PATH" ]] && [[ -n "$(find "$AREAS_PATH" -type f -name "*.md" 2>/dev/null)" ]]; then
+          merge_target=$(select_from_list "area" "$AREAS_PATH" "name" 2>/dev/null)
+          if [[ -z "$merge_target" ]]; then
+            echo "   ❌ No area selected, skipping merge"
+          else
+            areas_to_merge+=("$area_slug|$merge_target")
+            echo "   → Marked for merging with: $merge_target"
+          fi
+        else
+          read -p "   Area name: " merge_target
+          if [[ -n "$merge_target" ]]; then
+            areas_to_merge+=("$area_slug|$merge_target")
+            echo "   → Marked for merging with: $merge_target"
+          fi
+        fi
+      else
+        areas_to_archive+=("$area_slug")
+        echo "   → Marked for archiving"
+      fi
+    else
+      echo "2. How is this area doing? (good/needs-attention/excellent)"
+      read -p "   " area_status
+      echo ""
+      
+      if [[ "$area_status" == "needs-attention" ]]; then
+        areas_needing_attention+=("$area_slug")
+        echo "3. What needs attention?"
+        read -p "   " attention_needed
+        echo ""
+        
+        # Quick review
+        review_area "$area_slug"
+      else
+        echo "3. Any updates needed? (y/n)"
+        read -p "   " needs_update
+        if [[ "$needs_update" == "y" || "$needs_update" == "Y" ]]; then
+          review_area "$area_slug"
+        fi
+      fi
+    fi
+    
+    echo ""
+  done
+  
+  # Summary
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "📊 Review Summary"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  if [[ ${#areas_to_archive[@]} -gt 0 ]]; then
+    echo "Areas to archive:"
+    for area in "${areas_to_archive[@]}"; do
+      local area_name=$(echo "$area" | tr '-' ' ' | sed 's/\b\(.\)/\u\1/g')
+      echo "  • $area_name"
+    done
+    echo ""
+    read -p "Archive these areas now? (y/n) " archive_now
+    if [[ "$archive_now" == "y" || "$archive_now" == "Y" ]]; then
+      for area in "${areas_to_archive[@]}"; do
+        gtd-area archive "$area"
+      done
+    fi
+    echo ""
+  fi
+  
+  if [[ ${#areas_to_merge[@]} -gt 0 ]]; then
+    echo "Areas to merge:"
+    for merge_pair in "${areas_to_merge[@]}"; do
+      local source=$(echo "$merge_pair" | cut -d'|' -f1 | tr '-' ' ' | sed 's/\b\(.\)/\u\1/g')
+      local target=$(echo "$merge_pair" | cut -d'|' -f2 | tr '-' ' ' | sed 's/\b\(.\)/\u\1/g')
+      echo "  • $source → $target"
+    done
+    echo ""
+    echo "Note: Manual merge required. Review projects and tasks in these areas."
+    echo ""
+  fi
+  
+  if [[ ${#areas_needing_attention[@]} -gt 0 ]]; then
+    echo "Areas needing attention:"
+    for area in "${areas_needing_attention[@]}"; do
+      local area_name=$(echo "$area" | tr '-' ' ' | sed 's/\b\(.\)/\u\1/g')
+      echo "  • $area_name"
+    done
+    echo ""
+  fi
+  
+  # Ask about new areas
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "🆕 New Areas"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo "Are there new areas of responsibility you need to add?"
+  read -p "  (y/n): " add_new
+  echo ""
+  
+  if [[ "$add_new" == "y" || "$add_new" == "Y" ]]; then
+    echo "Options:"
+    echo "  1) Use starter areas wizard (recommended)"
+    echo "  2) Create custom area"
+    echo ""
+    read -p "Choose (1/2): " choice
+    
+    case "$choice" in
+      1)
+        if command -v gtd-area-starter &>/dev/null; then
+          gtd-area-starter
+        else
+          echo "Run: gtd-area-starter"
+        fi
+        ;;
+      2)
+        echo ""
+        read -p "Area name: " new_area_name
+        if [[ -n "$new_area_name" ]]; then
+          gtd-area create "$new_area_name"
+        fi
+        ;;
+    esac
+  fi
+  
+  echo ""
+  echo "✓ Area review complete!"
+  echo ""
+}
+
+# Archive area
+archive_area() {
+  local area_name="$1"
+  if [[ -z "$area_name" ]]; then
+    echo "Usage: gtd-area archive <area-name>"
+    exit 1
+  fi
+  
+  area_name=$(echo "$area_name" | tr ' ' '-' | tr '[:upper:]' '[:lower:]')
+  local area_file="${AREAS_PATH}/${area_name}.md"
+  
+  if [[ ! -f "$area_file" ]]; then
+    echo "❌ Area not found: $area_name"
+    exit 1
+  fi
+  
+  # Update status to archived
+  update_frontmatter_value "$area_file" "status" "archived"
+  update_frontmatter_value "$area_file" "archived" "${TODAY}T${NOW}"
+  
+  # Move to archive directory
+  mkdir -p "${ARCHIVE_PATH}/areas"
+  mv "$area_file" "${ARCHIVE_PATH}/areas/"
+  
+  echo "✓ Archived: $area_name"
+  echo "  Moved to: ${ARCHIVE_PATH}/areas/"
+  
+  # Show warning if there are related projects or tasks
+  local project_count=0
+  local task_count=0
+  
+  if [[ -d "$PROJECTS_PATH" ]]; then
+    while IFS= read -r project_dir; do
+      local readme="${project_dir}/README.md"
+      if [[ -f "$readme" ]]; then
+        local project_area=$(get_frontmatter_value "$readme" "area")
+        if [[ "$project_area" == "$area_name" ]]; then
+          ((project_count++))
+        fi
+      fi
+    done < <(find "$PROJECTS_PATH" -type d -mindepth 1 -maxdepth 1 2>/dev/null)
+  fi
+  
+  if [[ -d "$TASKS_PATH" ]]; then
+    while IFS= read -r task_file; do
+      local task_area=$(get_frontmatter_value "$task_file" "area")
+      if [[ "$task_area" == "$area_name" ]]; then
+        ((task_count++))
+      fi
+    done < <(find "$TASKS_PATH" -type f -name "*.md" 2>/dev/null)
+  fi
+  
+  if [[ $project_count -gt 0 || $task_count -gt 0 ]]; then
+    echo ""
+    echo "⚠️  Warning: This area has related items:"
+    if [[ $project_count -gt 0 ]]; then
+      echo "   • $project_count project(s) still linked to this area"
+    fi
+    if [[ $task_count -gt 0 ]]; then
+      echo "   • $task_count task(s) still linked to this area"
+    fi
+    echo ""
+    echo "   Consider reassigning these items to another area before archiving."
+  fi
+}
+
+# Main
+main() {
+  case "$1" in
+    create)
+      shift
+      create_area "$@"
+      ;;
+    list|ls)
+      list_areas
+      ;;
+    view)
+      shift
+      view_area "$1"
+      ;;
+    add-task)
+      shift
+      add_task_to_area "$@"
+      ;;
+    add-project)
+      shift
+      add_project_to_area "$@"
+      ;;
+    add-note)
+      shift
+      add_note_to_area "$@"
+      ;;
+    review)
+      shift
+      if [[ -z "$1" ]]; then
+        review_all_areas
+      else
+        review_area "$1"
+      fi
+      ;;
+    review-all)
+      review_all_areas
+      ;;
+    archive)
+      shift
+      archive_area "$1"
+      ;;
+    update)
+      shift
+      update_area "$@"
+      ;;
+    --help|-h|"")
+      echo "Usage: gtd-area <command> [options]"
+      echo ""
+      echo "Commands:"
+      echo "  create <name>                  Create a new area"
+      echo "  list|ls                        List all areas"
+      echo "  view <name>                    View area details"
+      echo "  add-task <area> <description>  Add task to area"
+      echo "  add-project <area> <name>      Add project to area"
+      echo "  add-note <area> [note]         Add note to area"
+      echo "  update <area> <description>    Update area description"
+      echo "  review [name]                  Review area (or all areas if no name)"
+      echo "  review-all                     Review all areas systematically"
+      echo "  archive <name>                 Archive an area"
+      echo ""
+      echo "Examples:"
+      echo "  gtd-area create \"Health\""
+      echo "  gtd-area list"
+      echo "  gtd-area view health"
+      echo "  gtd-area add-task health \"Exercise daily\""
+      echo "  gtd-area add-project health \"Fitness Program\""
+      echo "  gtd-area add-note health \"Medication schedule and dosages\""
+      echo "  gtd-area update health \"Maintaining physical and mental wellness\""
+      echo "  gtd-area review health"
+      exit 0
+      ;;
+    *)
+      echo "Unknown command: $1"
+      echo "Run 'gtd-area --help' for usage"
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
+
+
+

@@ -1,0 +1,107 @@
+# GTD Chat TUI — Docker Compose
+# Same network: TUI uses http://gtd-api:8765 and http://chat:5050 (container names).
+# Ollama stays on host (host.docker.internal:11434) unless you add it to the stack.
+#
+# GTD_REPO_PATH: path to gtd-organization-system. Makefile sets it automatically:
+#   - If this repo is next to gtd-organization-system (e.g. under gtd_system), uses that sibling.
+#   - Else defaults to ${HOME}/code/gtd-organization-system.
+# Override if needed: export GTD_REPO_PATH=/path/to/gtd-organization-system
+#
+# Optional host paths for data (API reads these inside the container). Defaults:
+#   GTD_DATA_PATH=~/Documents/gtd
+#   SECOND_BRAIN_PATH=~/Documents/Second Brain
+#   DAILY_LOGS_PATH=~/Documents/daily logs
+# Set in .env or export before docker-compose so the API can see your data.
+#
+# Full stack in Docker:  make docker-up-full   (gtd-api + chat + gtd-tui)
+# Chat + TUI only (GTD API on host):  make docker-up
+
+networks:
+  app:
+    driver: bridge
+
+services:
+  # GTD API from gtd-organization-system; same network so TUI uses http://gtd-api:8765
+  gtd-api:
+    networks: [app]
+    build:
+      context: ${GTD_REPO_PATH:-${HOME}/code/gtd-organization-system}
+      dockerfile: api/Dockerfile
+    image: gtd-api
+    container_name: gtd-api
+    volumes:
+      - ${GTD_REPO_PATH:-${HOME}/code/gtd-organization-system}:/gtd:rw
+      # Mount host data dirs so the API can read GTD, Second Brain, daily logs
+      - ${GTD_DATA_PATH:-${HOME}/Documents/gtd}:/gtd-data:ro
+      - ${SECOND_BRAIN_PATH:-${HOME}/Documents/Second Brain}:/second-brain:ro
+      - ${DAILY_LOGS_PATH:-${HOME}/Documents/daily logs}:/daily-logs:rw
+    ports:
+      - "8765:8765"
+    working_dir: /gtd/api
+    environment:
+      GTD_BASE_DIR: /gtd-data
+      SECOND_BRAIN_DIR: /second-brain
+      DAILY_LOGS_DIR: /daily-logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=5)"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  gtd-tui:
+    build: .
+    image: gtd-chat-tui
+    container_name: gtd-tui
+    networks: [app]
+    tty: true
+    stdin_open: true
+    env_file: .env
+    volumes:
+      - .:/app
+      - ${GTD_REPO_PATH:-${HOME}/code/gtd-organization-system}:/gtd:rw
+    environment:
+      GTD_ORGANIZATION_SYSTEM_REPO: /gtd
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      GTD_API_URL: http://gtd-api:8765
+      CHAT_API_URL: http://chat:5050
+      SOULS_ROOT: /app
+      # Timezone for TUI clock (America/Denver, Europe/London, etc.); set TZ in .env when traveling
+      TZ: ${TZ:-America/Denver}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      gtd-api:
+        condition: service_healthy
+      chat:
+        condition: service_started
+
+  # Chat API: same network → gtd-tui uses http://chat:5050; chat calls GTD API by name
+  chat:
+    build: .
+    image: gtd-chat-tui
+    container_name: gtd-chat
+    networks: [app]
+    env_file: .env
+    volumes:
+      - .:/app
+      - ${GTD_REPO_PATH:-${HOME}/code/gtd-organization-system}:/gtd:rw
+      - ${GTD_DATA_PATH:-${HOME}/Documents/gtd}:/gtd-data:ro
+      - ${SECOND_BRAIN_PATH:-${HOME}/Documents/Second Brain}:/second-brain:ro
+      - ${DAILY_LOGS_PATH:-${HOME}/Documents/daily logs}:/daily-logs:rw
+    environment:
+      GTD_ORGANIZATION_SYSTEM_REPO: /gtd
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      GTD_API_URL: http://gtd-api:8765
+      CHAT_PORT: "5050"
+      GTD_BASE_DIR: /gtd-data
+      SECOND_BRAIN_DIR: /second-brain
+      DAILY_LOGS_DIR: /daily-logs
+      SOULS_ROOT: /app
+    ports:
+      - "5050:5050"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["python", "-m", "service.chat_server"]
+    depends_on:
+      - gtd-api

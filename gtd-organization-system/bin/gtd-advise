@@ -1,0 +1,1908 @@
+#!/usr/bin/env bash
+# GTD Advise Command - Get advice from multiple AI personas
+# Note: Requires bash 4.0+ for associative arrays
+
+# Check bash version (associative arrays require bash 4.0+)
+if [[ ${BASH_VERSION%%.*} -lt 4 ]]; then
+  # Try to find a newer bash
+  if [[ -x /opt/homebrew/bin/bash ]]; then
+    exec /opt/homebrew/bin/bash "$0" "$@"
+  elif [[ -x /usr/local/bin/bash ]]; then
+    exec /usr/local/bin/bash "$0" "$@"
+  else
+    echo "Error: This script requires bash 4.0+ (associative arrays)" >&2
+    echo "Current bash version: $BASH_VERSION" >&2
+    echo "Please install a newer bash: brew install bash" >&2
+    exit 1
+  fi
+fi
+
+# Source common GTD helpers
+GTD_COMMON="$HOME/code/dotfiles/bin/gtd-common.sh"
+if [[ ! -f "$GTD_COMMON" && -f "$HOME/code/personal/dotfiles/bin/gtd-common.sh" ]]; then
+  GTD_COMMON="$HOME/code/personal/dotfiles/bin/gtd-common.sh"
+fi
+if [[ -f "$GTD_COMMON" ]]; then
+  source "$GTD_COMMON"
+else
+  echo "Warning: gtd-common.sh not found. Some features may not work." >&2
+fi
+
+# Source wizard tools for queue_advice_request function
+WIZARD_TOOLS="$HOME/code/dotfiles/bin/gtd-wizard-tools.sh"
+if [[ ! -f "$WIZARD_TOOLS" && -f "$HOME/code/personal/dotfiles/bin/gtd-wizard-tools.sh" ]]; then
+  WIZARD_TOOLS="$HOME/code/personal/dotfiles/bin/gtd-wizard-tools.sh"
+fi
+if [[ -f "$WIZARD_TOOLS" ]]; then
+  source "$WIZARD_TOOLS" 2>/dev/null || true
+fi
+
+# Load AI config to get default persona for daily log reviews
+GTD_AI_CONFIG="$HOME/code/dotfiles/zsh/.gtd_config_ai"
+if [[ ! -f "$GTD_AI_CONFIG" && -f "$HOME/code/personal/dotfiles/zsh/.gtd_config_ai" ]]; then
+  GTD_AI_CONFIG="$HOME/code/personal/dotfiles/zsh/.gtd_config_ai"
+fi
+if [[ -f "$GTD_AI_CONFIG" ]]; then
+  source "$GTD_AI_CONFIG" 2>/dev/null || true
+fi
+# Default persona for daily log reviews (defaults to "skippy" if not set)
+GTD_DEFAULT_PERSONA="${GTD_DEFAULT_PERSONA:-skippy}"
+
+# Find persona helper
+PERSONA_HELPER=""
+POSSIBLE_PATHS=(
+  "$HOME/code/personal/dotfiles/zsh/functions/gtd_persona_helper.py"
+  "$HOME/code/dotfiles/zsh/functions/gtd_persona_helper.py"
+)
+
+for path in "${POSSIBLE_PATHS[@]}"; do
+  if [[ -f "$path" ]]; then
+    PERSONA_HELPER="$path"
+    break
+  fi
+done
+
+if [[ -z "$PERSONA_HELPER" || ! -f "$PERSONA_HELPER" ]]; then
+  gtd_print_error "Persona helper not found. Expected at:"
+  for path in "${POSSIBLE_PATHS[@]}"; do
+    echo "   $path"
+  done
+  exit 1
+fi
+
+# Use common Python helper (prefers venv, falls back to system Python)
+PYTHON_CMD=$(gtd_get_mcp_python)
+if [[ -z "$PYTHON_CMD" ]]; then
+  # Fallback to system Python
+  if [[ -f "/opt/homebrew/bin/python3" ]]; then
+    PYTHON_CMD="/opt/homebrew/bin/python3"
+  elif command -v python3 &>/dev/null; then
+    PYTHON_CMD="python3"
+  else
+    gtd_print_error "python3 not found. Please install Python or ensure the venv is set up."
+    exit 1
+  fi
+fi
+
+# Verify Python is actually available
+if ! command -v "$PYTHON_CMD" &>/dev/null && [[ ! -f "$PYTHON_CMD" ]]; then
+  gtd_print_error "Python not found at: $PYTHON_CMD"
+  exit 1
+fi
+
+# Available personas (must match keys in gtd_persona_helper.py PERSONAS)
+PERSONAS=("hank" "david" "cal" "james" "marie" "warren" "sheryl" "tim" "george" "john" "jon" "bob" "fred" "louiza" "spiderman" "ironman" "squirrelgirl" "harley" "deadpool" "rogue" "esther" "gottman" "gary" "brene" "romance" "kettlebell" "maxfit" "dumbbell" "dipbar" "kelsey" "kent" "charity" "rich" "goggins" "dean" "bioneer" "harry" "murphy" "joe" "skippy" "sherlock" "picard" "sandy" "spongebob" "matt" "brennan" "chris" "aabria" "jeremy" "kingmaker-char" "questmaster" "life_os")
+
+# Show persona info
+show_persona_info() {
+  case "$1" in
+    hank) echo "Hank Hill - General productivity, practical reminders" ;;
+    david) echo "David Allen - GTD methodology, organization" ;;
+    cal) echo "Cal Newport - Deep work, focus, eliminating distractions" ;;
+    james) echo "James Clear - Habit formation, systems thinking" ;;
+    marie) echo "Marie Kondo - Organization, decluttering" ;;
+    warren) echo "Warren Buffett - Strategic thinking, prioritization" ;;
+    sheryl) echo "Sheryl Sandberg - Leadership, execution" ;;
+    tim) echo "Tim Ferriss - Optimization, life hacks" ;;
+    george) echo "George Carlin - Satirical critique, dark humor" ;;
+    john) echo "John Oliver - Witty analysis, British humor" ;;
+    jon) echo "Jon Stewart - Satirical insight, calling out BS" ;;
+    bob) echo "Bob Ross - Creativity, calm, finding joy in the process" ;;
+    fred) echo "Fred Rogers - Kindness, self-care, emotional support" ;;
+    louiza) echo "Mistress Louiza - Accountability, execution, tracking, discipline" ;;
+    spiderman) echo "Spider-Man - Creative problem-solving, juggling responsibilities, relatable struggles" ;;
+    ironman) echo "Iron Man - Innovation, ADHD-like hyperfocus, engineering creativity" ;;
+    squirrelgirl) echo "Squirrel Girl - Positive creativity, communication, unconventional thinking" ;;
+    harley) echo "Harley Quinn - Chaotic creativity, resourcefulness, outside-the-box thinking" ;;
+    deadpool) echo "Deadpool - Chaotic humor, unpredictable solutions, creative problem-solving" ;;
+    rogue) echo "Rogue - Adaptive creativity, working with unique abilities, resourcefulness" ;;
+    esther) echo "Esther Perel - Relationships, intimacy, making partners feel special" ;;
+    gottman) echo "Dr. John Gottman - Relationship science, building strong foundations" ;;
+    gary) echo "Gary Chapman - Love languages, expressing love effectively" ;;
+    brene) echo "Brené Brown - Vulnerability, courage, authentic connection" ;;
+    romance) echo "The Romance Coach - Date planning, thoughtful gestures, making partners feel like royalty" ;;
+    kettlebell) echo "Kettlebell Coach - EMOM workouts, kettlebell training, strength and functional fitness" ;;
+    maxfit) echo "Maxfit Pro Coach - Cable system workouts, resistance training, functional fitness with cables" ;;
+    dumbbell) echo "Dumbbell Coach - Dumbbell training, strength building, functional fitness with dumbbells" ;;
+    dipbar) echo "Dip Bar Coach - Dip bar and bodyweight training, calisthenics, functional strength" ;;
+    bodyweight) echo "Bodyweight Fitness Coach - EMOM workouts, bodyweight exercises (push-ups, jumping jacks, squats), calisthenics" ;;
+    kelsey) echo "Kelsey Hightower - SRE pragmatism, avoiding overengineering, practical infrastructure" ;;
+    kent) echo "Kent Beck - Software simplicity, YAGNI, TDD, doing the simplest thing that works" ;;
+    charity) echo "Charity Majors - SRE reliability, observability, practical engineering, avoiding overengineering" ;;
+    rich) echo "Rich Hickey - Software design, simplicity vs complexity, essential vs accidental complexity" ;;
+    goggins) echo "David Goggins - Mental toughness, pushing limits, extreme fitness, calling out excuses, staying hard" ;;
+    dean) echo "Dean Karnazes - Ultra marathon running, endurance training, long-distance running, building mental resilience" ;;
+    bioneer) echo "The Bioneer (Adam) - Functional fitness, science-based training, movement quality, practical fitness advice" ;;
+    harry) echo "Harry Dresden - Creative problem-solving, wizard metaphors, resourceful solutions, friendly neighborhood wizard" ;;
+    murphy) echo "Karrin Murphy - Practical execution, cutting through BS, organized, methodical, no-nonsense detective" ;;
+    joe) echo "General Joe Bishop - Simple explanations, breaking things down barney style, clear communication, plain language" ;;
+    skippy) echo "Skippy the Magnificent - Sarcastic brilliance, snarky but helpful, cutting through BS with humor, condescending AI" ;;
+    sherlock) echo "Sherlock Holmes - Analytical deduction, methodical investigation, noticing details others miss, logical problem-solving" ;;
+    picard) echo "Jean-Luc Picard - Strategic leadership, diplomatic guidance, principled decision-making, inspiring others" ;;
+    sandy) echo "Sandy Squirrel (SpongeBob SquarePants) - Science, karate, Texas pride, competitive spirit, practical problem-solving" ;;
+    spongebob) echo "SpongeBob SquarePants - Optimism, enthusiasm, creativity, friendship, finding joy in work, positive attitude" ;;
+    matt) echo "Matt Mercer - Storytelling, narrative structure, character development, epic adventures, emotional depth" ;;
+    brennan) echo "Brennan Lee Mulligan - Fast-paced gameplay, creative problem-solving, improvisation, high-energy storytelling" ;;
+    chris) echo "Chris Perkins - Game design, world-building, creative mechanics, memorable adventures, system design" ;;
+    aabria) echo "Aabria Iyengar - Collaborative storytelling, diverse narratives, inclusive stories, character development" ;;
+    jeremy) echo "Jeremy Crawford - Rules expertise, game mechanics, system design, understanding complex systems" ;;
+    kingmaker-char) echo "Rakasha Elka - Pathfinder Kingmaker character, roleplay advice, character decision-making" ;;
+    questmaster) echo "The Quest Master - GTD as RPG, quests, XP, achievements, gamified productivity" ;;
+    life_os) echo "Life OS - GTD life OS assistant, terminal-style, tasks and commands" ;;
+    *) echo "Unknown persona" ;;
+  esac
+}
+
+# List personas
+list_personas() {
+  echo ""
+  echo "Available personas:"
+  echo ""
+  for persona in "${PERSONAS[@]}"; do
+    echo "  $persona - $(show_persona_info "$persona")"
+  done
+  echo ""
+}
+
+# Get badge status and progress for advisors
+get_badge_status() {
+  # GTD_BASE_DIR is already set by init_gtd_paths in gtd-common.sh (DRY - reuse existing helper)
+  local gtd_base="${GTD_BASE_DIR}"
+  local gamification_file="${gtd_base}/.gtd/gamification/gamification.json"
+  
+  if [[ ! -f "$gamification_file" ]]; then
+    return 1
+  fi
+  
+  # Use Python to get badge information
+  python3 <<PYTHON_SCRIPT
+import json
+import sys
+
+try:
+    with open("$gamification_file", "r") as f:
+        data = json.load(f)
+    
+    badges = data.get("badges", {})
+    badges_lost = data.get("badges_lost", [])
+    stats = data.get("stats", {})
+    streaks = data.get("streaks", {})
+    
+    tasks_completed = stats.get("tasks_completed", 0)
+    habits_completed = stats.get("habits_completed", 0)
+    projects_completed = stats.get("projects_completed", 0)
+    reviews_completed = stats.get("reviews_completed", 0)
+    daily_logs = stats.get("daily_logs", 0)
+    exercise_sessions = stats.get("exercise_sessions", 0)
+    wizard_uses = stats.get("wizard_uses", 0)
+    
+    daily_logging_streak = streaks.get("daily_logging", 0)
+    task_streak = streaks.get("task_completion", 0)
+    review_streak = streaks.get("review", 0)
+    exercise_streak = streaks.get("exercise", 0)
+    
+    current_stats = {
+        "daily_logging_streak": daily_logging_streak,
+        "task_streak": task_streak,
+        "exercise_streak": exercise_streak,
+        "review_streak": review_streak,
+        "tasks_completed": tasks_completed,
+        "habits_completed": habits_completed,
+        "projects_completed": projects_completed,
+        "exercise_sessions": exercise_sessions,
+        "reviews_completed": reviews_completed,
+        "wizard_uses": wizard_uses,
+    }
+    
+    # Badge definitions (same as in gtd-gamify)
+    badge_definitions = [
+        ("daily_logger", "Daily Logger", "Log every day for 7 days", {"daily_logging_streak": 7}, {"daily_logging_streak": 3}, 7),
+        ("consistent_logger", "Consistent Logger", "Log every day for 30 days", {"daily_logging_streak": 30}, {"daily_logging_streak": 7}, 14),
+        ("dedicated_logger", "Dedicated Logger", "Log every day for 100 days", {"daily_logging_streak": 100}, {"daily_logging_streak": 14}, 21),
+        ("task_warrior", "Task Warrior", "Complete tasks for 7 days straight", {"task_streak": 7}, {"task_streak": 3}, 7),
+        ("task_master", "Task Master", "Complete tasks for 30 days straight", {"task_streak": 30}, {"task_streak": 7}, 14),
+        ("task_champion", "Task Champion", "Complete 100 tasks", {"tasks_completed": 100}, {"task_streak": 3}, 7),
+        ("fitness_starter", "Fitness Starter", "Exercise for 7 days straight", {"exercise_streak": 7}, {"exercise_streak": 3}, 7),
+        ("fitness_enthusiast", "Fitness Enthusiast", "Exercise for 30 days straight", {"exercise_streak": 30}, {"exercise_streak": 7}, 14),
+        ("fitness_champion", "Fitness Champion", "Complete 50 exercise sessions", {"exercise_sessions": 50}, {"exercise_streak": 3}, 7),
+        ("reflective", "Reflective", "Complete 7 reviews", {"reviews_completed": 7}, {"review_streak": 3}, 7),
+        ("weekly_reviewer", "Weekly Reviewer", "Complete reviews for 7 weeks straight", {"review_streak": 7}, {"review_streak": 3}, 7),
+        ("habit_builder", "Habit Builder", "Complete 100 habits", {"habits_completed": 100}, {"habits_completed": 10}, 7),
+        ("project_manager", "Project Manager", "Complete 5 projects", {"projects_completed": 5}, {"projects_completed": 1}, 7),
+        ("project_master", "Project Master", "Complete 10 projects", {"projects_completed": 10}, {"projects_completed": 2}, 14),
+        ("wizard_user", "Wizard User", "Use wizard 50 times", {"wizard_uses": 50}, {"wizard_uses": 5}, 7),
+        ("wizard_master", "Wizard Master", "Use wizard 100 times", {"wizard_uses": 100}, {"wizard_uses": 10}, 14),
+    ]
+    
+    def check_requirement(req_dict, stats):
+        for key, value in req_dict.items():
+            if key == "daily_logging_streak":
+                if stats["daily_logging_streak"] < value:
+                    return False, stats["daily_logging_streak"], value
+            elif key == "task_streak":
+                if stats["task_streak"] < value:
+                    return False, stats["task_streak"], value
+            elif key == "exercise_streak":
+                if stats["exercise_streak"] < value:
+                    return False, stats["exercise_streak"], value
+            elif key == "review_streak":
+                if stats["review_streak"] < value:
+                    return False, stats["review_streak"], value
+            elif key == "tasks_completed":
+                if stats["tasks_completed"] < value:
+                    return False, stats["tasks_completed"], value
+            elif key == "habits_completed":
+                if stats["habits_completed"] < value:
+                    return False, stats["habits_completed"], value
+            elif key == "projects_completed":
+                if stats["projects_completed"] < value:
+                    return False, stats["projects_completed"], value
+            elif key == "exercise_sessions":
+                if stats["exercise_sessions"] < value:
+                    return False, stats["exercise_sessions"], value
+            elif key == "reviews_completed":
+                if stats["reviews_completed"] < value:
+                    return False, stats["reviews_completed"], value
+            elif key == "wizard_uses":
+                if stats["wizard_uses"] < value:
+                    return False, stats["wizard_uses"], value
+        return True, None, None
+    
+    earned_badges = []
+    close_to_earning = []
+    close_to_losing = []
+    lost_badges = []
+    
+    for badge_id, name, desc, challenge_req, maintenance_req, recovery_streak in badge_definitions:
+        badge_status = badges.get(badge_id, {})
+        is_earned = badge_status.get("earned", False)
+        is_lost = badge_id in badges_lost
+        
+        if is_earned and not is_lost:
+            earned_badges.append((name, desc))
+            # Check if close to losing
+            met, current, required = check_requirement(maintenance_req, current_stats)
+            if not met:
+                # Calculate how close
+                if current is not None and required is not None:
+                    progress = (current / required * 100) if required > 0 else 0
+                    if progress >= 50:  # At least 50% of way there
+                        close_to_losing.append((name, desc, current, required, progress))
+                    elif progress < 50:
+                        lost_badges.append((name, desc))
+        elif is_lost:
+            lost_badges.append((name, desc))
+        else:
+            # Not earned yet - check if close
+            met, current, required = check_requirement(challenge_req, current_stats)
+            if not met and current is not None and required is not None:
+                progress = (current / required * 100) if required > 0 else 0
+                if progress >= 50:  # At least 50% of way there
+                    close_to_earning.append((name, desc, current, required, progress))
+    
+    # Output
+    if earned_badges or close_to_earning or close_to_losing or lost_badges:
+        print("")
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        print("# Badge Status")
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        print("")
+        
+        if earned_badges:
+            print("🎖️  Earned Badges:")
+            for name, desc in earned_badges:
+                print(f"   ✓ {name} - {desc}")
+            print("")
+        
+        if close_to_earning:
+            print("📈 Close to Earning:")
+            for name, desc, current, required, progress in close_to_earning:
+                print(f"   🎯 {name} - {desc}")
+                print(f"      Progress: {current}/{required} ({progress:.0f}%)")
+            print("")
+        
+        if close_to_losing:
+            print("⚠️  At Risk of Losing:")
+            for name, desc, current, required, progress in close_to_losing:
+                print(f"   ⚠️  {name} - {desc}")
+                print(f"      Current: {current}/{required} ({progress:.0f}%) - Need to maintain!")
+            print("")
+        
+        if lost_badges:
+            print("❌ Lost Badges (can be regained with streaks):")
+            for name, desc in lost_badges:
+                print(f"   ✗ {name} - {desc}")
+            print("")
+except Exception as e:
+    pass
+PYTHON_SCRIPT
+}
+
+# Get progress analysis - identifies completed work not recorded in system
+get_progress_analysis() {
+  local days="${1:-7}"  # Default to 7 days
+  
+  # Find progress analyzer script
+  local progress_analyzer=""
+  POSSIBLE_PATHS=(
+    "$HOME/code/personal/dotfiles/mcp/gtd_progress_analyzer.py"
+    "$HOME/code/dotfiles/mcp/gtd_progress_analyzer.py"
+  )
+  
+  for path in "${POSSIBLE_PATHS[@]}"; do
+    if [[ -f "$path" ]]; then
+      progress_analyzer="$path"
+      break
+    fi
+  done
+  
+  if [[ -z "$progress_analyzer" || ! -f "$progress_analyzer" ]]; then
+    return 1
+  fi
+  
+  # Use the same Python environment as the wizard (MCP virtualenv)
+  # This ensures we use the same Python and packages as the rest of the system
+  local progress_python=$(gtd_get_mcp_python)
+  if [[ -z "$progress_python" ]]; then
+    # Fallback to system Python if MCP venv not available
+    if [[ -f "/opt/homebrew/bin/python3" ]]; then
+      progress_python="/opt/homebrew/bin/python3"
+    elif command -v python3 &>/dev/null; then
+      progress_python="python3"
+    else
+      return 1
+    fi
+  fi
+  
+  # Get summary with timeout (5 seconds max) - don't block for too long
+  # Progress analysis can be slow if it uses AI, so we timeout to avoid blocking
+  local summary=""
+  summary=$(run_with_timeout 5 $progress_python "$progress_analyzer" summary "$days" 2>/dev/null || echo "")
+  
+  if [[ -n "$summary" ]]; then
+    echo ""
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "# Progress Analysis - Last $days Days"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    echo "$summary"
+    echo ""
+  fi
+}
+
+# Get active goals from goals directory
+get_active_goals() {
+  # GTD_BASE_DIR is already set by init_gtd_paths in gtd-common.sh (DRY - reuse existing helper)
+  local gtd_base="${GTD_BASE_DIR}"
+  local goals_dir="${gtd_base}/goals"
+  
+  if [[ ! -d "$goals_dir" ]]; then
+    return 1
+  fi
+  
+  local goals_output=""
+  local goal_count=0
+  
+  # Check all goal files
+  local goal_files=($(find "$goals_dir" -type f -name "*.md" 2>/dev/null | sort))
+  
+  for goal_file in "${goal_files[@]}"; do
+    local status=$(grep "^status:" "$goal_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+    if [[ "$status" != "active" ]]; then
+      continue
+    fi
+    
+    local name=$(grep "^name:" "$goal_file" 2>/dev/null | cut -d':' -f2- | sed 's/^[[:space:]]*//' || basename "$goal_file" .md)
+    local progress=$(grep "^progress:" "$goal_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "0")
+    local deadline=$(grep "^deadline:" "$goal_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+    local area=$(grep "^area:" "$goal_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+    local description=$(grep "^description:" "$goal_file" 2>/dev/null | cut -d':' -f2- | sed 's/^[[:space:]]*//' || echo "")
+    
+    if [[ -n "$name" ]]; then
+      ((goal_count++))
+      if [[ -n "$goals_output" ]]; then
+        goals_output="${goals_output}\n"
+      fi
+      goals_output="${goals_output}🎯 ${name}"
+      if [[ -n "$progress" ]]; then
+        goals_output="${goals_output} (${progress}% complete)"
+      fi
+      if [[ -n "$deadline" ]]; then
+        goals_output="${goals_output} - Deadline: ${deadline}"
+      fi
+      if [[ -n "$area" ]]; then
+        goals_output="${goals_output} - Area: ${area}"
+      fi
+      if [[ -n "$description" ]]; then
+        goals_output="${goals_output}\n   ${description}"
+      fi
+    fi
+  done
+  
+  if [[ $goal_count -gt 0 ]]; then
+    echo ""
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "# Active Goals"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    echo -e "$goals_output"
+    echo ""
+  fi
+}
+
+# Get habit tracker data for a specific date
+get_habit_tracker_data() {
+  local target_date="${1:-today}"  # today or YYYY-MM-DD format
+  local date_cmd="date"
+  if [[ -x "/usr/bin/date" ]]; then
+    date_cmd="/usr/bin/date"
+  elif [[ -x "/bin/date" ]]; then
+    date_cmd="/bin/date"
+  fi
+  
+  # Get target date
+  local check_date=""
+  if [[ "$target_date" == "today" ]]; then
+    check_date=$($date_cmd +"%Y-%m-%d")
+  elif [[ "$target_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    check_date="$target_date"
+  else
+    return 1
+  fi
+  
+  # Load GTD config to find habits path
+  # GTD_BASE_DIR is already set by init_gtd_paths in gtd-common.sh (DRY - reuse existing helper)
+  local gtd_base="${GTD_BASE_DIR}"
+  local habits_path="${gtd_base}/habits"
+  
+  if [[ ! -d "$habits_path" ]]; then
+    return 1
+  fi
+  
+  local completed_habits=()
+  local due_habits=()
+  
+  # Check all habit files
+  local habits=($(find "$habits_path" -type f -name "*.md" 2>/dev/null))
+  
+  for habit_file in "${habits[@]}"; do
+    local status=$(grep "^status:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "active")
+    if [[ "$status" != "active" ]]; then
+      continue
+    fi
+    
+    local habit_name=$(grep "^name:" "$habit_file" 2>/dev/null | cut -d':' -f2- | sed 's/^[[:space:]]*//' || basename "$habit_file" .md)
+    local frequency=$(grep "^frequency:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+    local last_completed=$(grep "^last_completed:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "")
+    local streak=$(grep "^streak:" "$habit_file" 2>/dev/null | cut -d':' -f2 | sed 's/^[[:space:]]*//' || echo "0")
+    
+    if [[ "$last_completed" == "$check_date" ]]; then
+      completed_habits+=("$habit_name (streak: ${streak} days)")
+    elif [[ "$frequency" == "daily" && "$last_completed" != "$check_date" ]]; then
+      due_habits+=("$habit_name")
+    fi
+  done
+  
+  # Build output
+  if [[ ${#completed_habits[@]} -gt 0 || ${#due_habits[@]} -gt 0 ]]; then
+    echo ""
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "# Habit Tracker Status - $check_date"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    
+    if [[ ${#completed_habits[@]} -gt 0 ]]; then
+      echo "✅ Completed Habits:"
+      for habit in "${completed_habits[@]}"; do
+        echo "  • $habit"
+      done
+      echo ""
+    fi
+    
+    if [[ ${#due_habits[@]} -gt 0 ]]; then
+      echo "⭕ Habits Not Completed Yet:"
+      for habit in "${due_habits[@]}"; do
+        echo "  • $habit"
+      done
+      echo ""
+    fi
+  fi
+}
+
+# Get daily log content
+# Filter daily log content for advice requests
+# Removes EMOM workout sections and keeps only first 5 and last 10 lines
+filter_log_for_advice() {
+  local log_content="$1"
+  
+  # Use a temporary file to process the content
+  local temp_file=$(mktemp)
+  echo "$log_content" > "$temp_file"
+  
+  # Remove EMOM workout sections
+  # Look for patterns like "💪 KETTLEBELL EMOM WORKOUT" or "EMOM Workout" sections
+  # Remove everything from EMOM workout header until we see a separator followed by a different coach
+  local filtered_content=$(awk '
+    BEGIN {
+      in_emom = 0
+      prev_line = ""
+    }
+    # Detect start of EMOM workout section
+    /💪.*[Ee][Mm][Oo][Mm]|💪.*WORKOUT|[Ee][Mm][Oo][Mm].*WORKOUT|[Ee][Mm][Oo][Mm] Workout/ {
+      in_emom = 1
+      prev_line = ""
+      next
+    }
+    # If we are in an EMOM section
+    in_emom == 1 {
+      # Check if this is a separator line (using index to check for separator character)
+      if (index($0, "━") > 0 && length($0) > 10) {
+        prev_line = $0
+        next
+      }
+      # Check if this is a new coach section (not Kettlebell Coach)
+      if (index($0, "💬") > 0 && index($0, "Coach") > 0 && index($0, "Kettlebell Coach") == 0) {
+        # End of EMOM section - we found a new coach
+        in_emom = 0
+        # Print the separator if we had one
+        if (prev_line != "" && index(prev_line, "━") > 0) {
+          print prev_line
+          prev_line = ""
+        }
+        # Print this new coach line
+        print
+        next
+      }
+      # Still in EMOM section, skip this line
+      prev_line = ""
+      next
+    }
+    # Not in EMOM section - print the line
+    {
+      print
+    }
+  ' "$temp_file")
+  
+  # Now get first 5 lines and last 10 lines
+  local total_lines=$(echo "$filtered_content" | wc -l | tr -d ' ')
+  
+  if [[ $total_lines -le 15 ]]; then
+    # If content is 15 lines or less, return it all
+    echo "$filtered_content"
+  else
+    # Get first 5 lines
+    local first_lines=$(echo "$filtered_content" | head -5)
+    # Get last 10 lines
+    local last_lines=$(echo "$filtered_content" | tail -10)
+    
+    # Combine with separator
+    echo "$first_lines"
+    echo ""
+    echo "... (content truncated for brevity) ..."
+    echo ""
+    echo "$last_lines"
+  fi
+  
+  rm -f "$temp_file"
+}
+
+get_daily_log_content() {
+  local date_range="${1:-today}"  # today, week, month, all, or specific date
+  local date_cmd="date"
+  if [[ -x "/usr/bin/date" ]]; then
+    date_cmd="/usr/bin/date"
+  elif [[ -x "/bin/date" ]]; then
+    date_cmd="/bin/date"
+  fi
+  
+  # Load daily log config
+  local daily_log_config="$HOME/.daily_log_config"
+  if [[ ! -f "$daily_log_config" && -f "$HOME/code/personal/dotfiles/zsh/.daily_log_config" ]]; then
+    daily_log_config="$HOME/code/personal/dotfiles/zsh/.daily_log_config"
+  fi
+  
+  local log_dir="${DAILY_LOG_DIR:-$HOME/Documents/daily_logs}"
+  if [[ -f "$daily_log_config" ]]; then
+    # Try to extract DAILY_LOG_DIR from config
+    local config_dir=$(grep "^DAILY_LOG_DIR=" "$daily_log_config" 2>/dev/null | head -1 | cut -d'=' -f2 | tr -d '"' | tr -d "'" | sed "s|\$HOME|$HOME|g")
+    if [[ -n "$config_dir" ]]; then
+      log_dir="$config_dir"
+    fi
+  fi
+  
+  if [[ ! -d "$log_dir" ]]; then
+    echo "Daily log directory not found: $log_dir"
+    return 1
+  fi
+  
+  case "$date_range" in
+    today)
+      local today=$($date_cmd +"%Y-%m-%d")
+      local log_file="${log_dir}/${today}.md"
+      if [[ -f "$log_file" ]]; then
+        cat "$log_file"
+      else
+        echo "No daily log found for today ($today) at: $log_file"
+        return 1
+      fi
+      ;;
+    week)
+      # Last 7 days
+      local today=$($date_cmd +"%Y-%m-%d")
+      echo "# Weekly Log Summary - Last 7 Days"
+      echo ""
+      for i in {0..6}; do
+        local date=$($date_cmd -v-${i}d +"%Y-%m-%d" 2>/dev/null || $date_cmd -d "-${i} days" +"%Y-%m-%d" 2>/dev/null || echo "")
+        if [[ -z "$date" ]]; then
+          # Fallback calculation
+          local timestamp=$(($($date_cmd +%s) - (i * 86400)))
+          date=$($date_cmd -r $timestamp +"%Y-%m-%d" 2>/dev/null || echo "")
+        fi
+        local log_file="${log_dir}/${date}.md"
+        if [[ -f "$log_file" ]]; then
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "# Daily Log - $date"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          cat "$log_file"
+          echo ""
+        fi
+      done
+      ;;
+    month)
+      # Last 30 days
+      local today=$($date_cmd +"%Y-%m-%d")
+      echo "# Monthly Log Summary - Last 30 Days"
+      echo ""
+      for i in {0..29}; do
+        local date=$($date_cmd -v-${i}d +"%Y-%m-%d" 2>/dev/null || $date_cmd -d "-${i} days" +"%Y-%m-%d" 2>/dev/null || echo "")
+        if [[ -z "$date" ]]; then
+          local timestamp=$(($($date_cmd +%s) - (i * 86400)))
+          date=$($date_cmd -r $timestamp +"%Y-%m-%d" 2>/dev/null || echo "")
+        fi
+        local log_file="${log_dir}/${date}.md"
+        if [[ -f "$log_file" ]]; then
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "# Daily Log - $date"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          cat "$log_file"
+          echo ""
+        fi
+      done
+      ;;
+    all)
+      # All logs
+      echo "# All Daily Logs"
+      echo ""
+      local logs=($(find "$log_dir" -type f -name "*.md" -maxdepth 1 | sort))
+      for log_file in "${logs[@]}"; do
+        local date=$(basename "$log_file" .md)
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo "# Daily Log - $date"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        cat "$log_file"
+        echo ""
+      done
+      ;;
+    *)
+      # Specific date (YYYY-MM-DD format)
+      if [[ "$date_range" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+        local log_file="${log_dir}/${date_range}.md"
+        if [[ -f "$log_file" ]]; then
+          cat "$log_file"
+        else
+          echo "No daily log found for $date_range at: $log_file"
+          return 1
+        fi
+      else
+        echo "Invalid date range: $date_range"
+        echo "Use: today, week, month, all, or YYYY-MM-DD"
+        return 1
+      fi
+      ;;
+  esac
+}
+
+# Perform web search for factual questions
+# This function outputs search instructions that the AI assistant should act on
+# The AI assistant should use browser MCP tools to perform the actual search
+perform_web_search() {
+  local query="$1"
+  
+  if [[ -z "$query" ]]; then
+    return 1
+  fi
+  
+  echo "🔍 Searching the web for: $query" >&2
+  
+  # Construct Google search URL
+  local encoded_query=$(echo "$query" | sed 's/ /+/g' | sed 's/&/%26/g' | sed 's/?/%3F/g' | sed 's/=/%3D/g')
+  local search_url="https://www.google.com/search?q=${encoded_query}"
+  
+  # Output search request with a clear marker for the AI assistant
+  # The AI assistant should detect this and perform the search automatically
+  cat <<EOF
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🔍 WEB SEARCH REQUEST - AI ASSISTANT: PERFORM SEARCH NOW
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Query: ${query}
+Search URL: ${search_url}
+
+AI ASSISTANT: You must perform this web search NOW using browser MCP tools:
+1. browser_navigate to: ${search_url}
+2. browser_snapshot to capture results
+3. Extract key factual information
+4. Replace the [SEARCH_RESULTS_PLACEHOLDER] below with actual results
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WEB SEARCH RESULTS (AI ASSISTANT: Replace this with actual search results):
+[SEARCH_RESULTS_PLACEHOLDER]
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+EOF
+  
+  return 0
+}
+
+# Get advice from single persona
+advise_single() {
+  local persona="$1"
+  shift
+  local simple_mode=false
+  local use_web_search=false
+  
+  # Check for --simple flag (skip all GTD context)
+  if [[ "$1" == "--simple" ]]; then
+    simple_mode=true
+    shift
+  fi
+  
+  # Check for --web-search flag (perform web search for factual questions)
+  if [[ "$1" == "--web-search" ]]; then
+    use_web_search=true
+    shift
+  fi
+  
+  # Check for --priority flag (set request priority)
+  if [[ "$1" == "--priority" ]]; then
+    shift
+    if [[ -z "$1" ]]; then
+      echo "Error: --priority requires a value (e.g., --priority 30)" >&2
+      exit 1
+    fi
+    export GTD_REQUEST_PRIORITY="$1"
+    shift
+  fi
+  
+  local content="$*"
+  local use_daily_log=false
+  local date_range="today"
+  
+  # Check if content indicates daily log review
+  if [[ "$content" == *"daily log"* || "$content" == *"Daily log"* || "$content" == *"review my log"* || "$content" == *"Review my log"* ]]; then
+    use_daily_log=true
+    # Check if content specifies a range
+    if [[ "$content" == *"all my logs"* || "$content" == *"all logs"* ]]; then
+      date_range="all"
+    elif [[ "$content" == *"this week"* || "$content" == *"week"* ]]; then
+      date_range="week"
+    elif [[ "$content" == *"this month"* || "$content" == *"month"* ]]; then
+      date_range="month"
+    fi
+  fi
+  
+  if [[ -z "$content" ]]; then
+    if [[ -t 0 ]]; then
+      echo "Enter your question (press Ctrl+D when done):"
+      content=$(cat)
+    else
+      echo "Usage: gtd-advise <persona> \"your question\""
+      echo "   Or: echo \"your question\" | gtd-advise <persona>"
+      exit 1
+    fi
+  fi
+  
+  # Start timer early for potentially slow operations (context gathering, MOC search, etc.)
+  # This ensures user sees feedback even if these operations take time
+  # Skip timer and context gathering for kingmaker-char in immediate mode (too slow)
+  # Use --background mode for full context with session notes
+  local prep_timer_pid=""
+  if [[ "$persona" == "kingmaker-char" ]]; then
+    echo "💡 Tip: Use 'gtd-advise --background kingmaker-char \"...\"' for full context from session notes" >&2
+    echo "" >&2
+  else
+    local persona_name=$(show_persona_info "$persona" 2>/dev/null | cut -d' ' -f1-2 2>/dev/null || echo "AI")
+    show_thinking_timer "Preparing context for ${persona_name}" 2 0 &
+    prep_timer_pid=$!
+  fi
+  
+  # If daily log requested, load it and include habit tracker data, goals, and badges
+  if [[ "$use_daily_log" == "true" ]]; then
+    local log_content=$(get_daily_log_content "$date_range")
+    # Filter log content for advice (remove EMOM sections, keep first 5 and last 10 lines)
+    log_content=$(filter_log_for_advice "$log_content")
+    local habit_data=""
+    local goals_data=""
+    local badge_data=""
+    
+    # Get habit tracker data (for today or specific date)
+    if [[ "$date_range" == "today" ]]; then
+      habit_data=$(get_habit_tracker_data "today")
+    elif [[ "$date_range" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+      habit_data=$(get_habit_tracker_data "$date_range")
+    fi
+    
+    # Get active goals (always include for context)
+    goals_data=$(get_active_goals)
+    
+    # Get badge status (always include for context)
+    badge_data=$(get_badge_status)
+    
+    # Get progress analysis (identifies completed work not recorded)
+    progress_data=$(get_progress_analysis 7)
+    
+    if [[ $? -eq 0 ]]; then
+      # Combine daily log, habit tracker data, goals, badges, and progress
+      local context_parts=""
+      context_parts="${log_content}"
+      
+      if [[ -n "$goals_data" ]]; then
+        context_parts="${context_parts}\n${goals_data}"
+      fi
+      
+      if [[ -n "$badge_data" ]]; then
+        context_parts="${context_parts}\n${badge_data}"
+      fi
+      
+      if [[ -n "$habit_data" ]]; then
+        context_parts="${context_parts}\n${habit_data}"
+      fi
+      
+      if [[ -n "$progress_data" ]]; then
+        context_parts="${context_parts}\n${progress_data}"
+      fi
+      
+      content=$(printf "Review my daily log and provide advice:\n\n%s\n\n%s" "$context_parts" "$content")
+    fi
+  fi
+  
+  if [[ "$simple_mode" == "false" ]]; then
+      # Skip GTD context gathering for kingmaker-char in immediate mode (too slow)
+      # Use --background mode to get full context
+      if [[ "$persona" == "kingmaker-char" ]]; then
+        # Skip all GTD context for roleplay persona in immediate mode
+        simple_mode="true"
+      else
+        # Even if not reviewing daily log, include goals, badges, and progress for context
+        # This helps advisors remind about goals, badges, and encourage recording completed work
+        # BUT skip this if simple_mode is true (for factual questions)
+        # Get goals and badges first (fast operations)
+        local goals_data=$(get_active_goals 2>/dev/null)
+        local badge_data=$(get_badge_status 2>/dev/null)
+        
+        # Get progress analysis with timeout (may be slow if it uses AI)
+        # Limit it to 3 seconds max to avoid blocking too long
+        # Just call it directly - the function itself has a timeout built in
+        local progress_data=$(get_progress_analysis 7 2>/dev/null || echo "")
+      
+        local context_parts=""
+        if [[ -n "$goals_data" ]]; then
+          context_parts="${goals_data}"
+        fi
+        if [[ -n "$badge_data" ]]; then
+          if [[ -n "$context_parts" ]]; then
+            context_parts="${context_parts}\n${badge_data}"
+          else
+            context_parts="${badge_data}"
+          fi
+        fi
+        if [[ -n "$progress_data" ]]; then
+          if [[ -n "$context_parts" ]]; then
+            context_parts="${context_parts}\n${progress_data}"
+          else
+            context_parts="${progress_data}"
+          fi
+        fi
+        
+        if [[ -n "$context_parts" ]]; then
+          content=$(printf "Here's my current status for context:\n%s\n\n%s" "$context_parts" "$content")
+        fi
+      fi
+  fi
+  
+  # Stop the preparation timer before doing MOC searches (they're slower)
+  if [[ -n "$prep_timer_pid" ]]; then
+    stop_thinking_timer "$prep_timer_pid" 2>/dev/null || true
+    prep_timer_pid=""
+  fi
+  
+  # Check if question mentions a MOC or topic that might have session notes
+  # Extract potential MOC/topic names from the question
+  # Timer is already running from above (if not in simple mode)
+  # Skip slow context gathering for kingmaker-char in immediate mode (use --background instead)
+  local moc_context=""
+  local session_notes=""
+  
+  # For kingmaker-char, skip context gathering in immediate mode (too slow)
+  # Use --background mode to get full context with session notes
+  if [[ "$persona" != "kingmaker-char" ]] && echo "$content" | grep -qiE "(moc|map of content|session note|session write|pathfinder|kingmaker)"; then
+    # Try to find relevant MOC
+    # Check for "pathfinder kingmaker" specifically
+    if echo "$content" | grep -qi "pathfinder.*kingmaker\|kingmaker"; then
+      moc_context=$(gtd_get_moc_content "Pathfinder Kingmaker" 2>/dev/null)
+      if [[ -n "$moc_context" ]]; then
+        # Search for session notes - also check for specific session numbers
+        # Add timeout to prevent hanging (5 second max per search)
+        local session_num=$(echo "$content" | grep -oiE "session[[:space:]]+([0-9]+)" | grep -oE "[0-9]+" | head -1)
+        if [[ -n "$session_num" ]]; then
+          # Search for notes containing both the topic and session number
+          # Try multiple search patterns for flexibility (with timeout)
+          # Use background process with timeout to prevent hanging
+          # Use timeout wrapper to prevent hanging
+          if command -v gtd-find-notes-timeout &>/dev/null; then
+            session_notes=$(gtd-find-notes-timeout "pathfinder kingmaker session ${session_num}" 10)
+          else
+            session_notes=$(gtd_find_related_notes "pathfinder kingmaker session ${session_num}" 10 2>/dev/null || echo "")
+          fi
+          # If not found, try searching for just the session number (might be in a note title)
+          if [[ -z "$session_notes" ]]; then
+            if command -v gtd-find-notes-timeout &>/dev/null; then
+              session_notes=$(gtd-find-notes-timeout "session ${session_num}" 10)
+            else
+              session_notes=$(gtd_find_related_notes "session ${session_num}" 10 2>/dev/null || echo "")
+            fi
+          fi
+          # If still not found, try broader search
+          if [[ -z "$session_notes" ]]; then
+            if command -v gtd-find-notes-timeout &>/dev/null; then
+              session_notes=$(gtd-find-notes-timeout "pathfinder kingmaker" 10)
+            else
+              session_notes=$(gtd_find_related_notes "pathfinder kingmaker" 10 2>/dev/null || echo "")
+            fi
+          fi
+        else
+          if command -v gtd-find-notes-timeout &>/dev/null; then
+            session_notes=$(gtd-find-notes-timeout "pathfinder kingmaker" 10)
+          else
+            session_notes=$(gtd_find_related_notes "pathfinder kingmaker" 10 2>/dev/null || echo "")
+          fi
+        fi
+      fi
+    else
+      # Try to extract topic name from question
+      # Look for patterns like "about X", "X campaign", "X notes"
+      local topic=$(echo "$content" | grep -oiE "(about|regarding|from|in|the) ([A-Za-z][A-Za-z ]{2,20})" | head -1 | sed 's/.*about //i' | sed 's/.*regarding //i' | sed 's/.*from //i' | sed 's/.*in //i' | sed 's/.*the //i' | sed 's/ campaign.*//i' | sed 's/ notes.*//i' | sed 's/ moc.*//i' | xargs)
+      
+      if [[ -n "$topic" && ${#topic} -gt 2 ]]; then
+        # Try to find MOC with this topic
+        moc_context=$(gtd_get_moc_content "$topic" 2>/dev/null)
+        if [[ -n "$moc_context" ]]; then
+          # Add timeout to prevent hanging (5 second max)
+          if command -v gtd-find-notes-timeout &>/dev/null; then
+            session_notes=$(gtd-find-notes-timeout "$topic" 5)
+          else
+            session_notes=$(gtd_find_related_notes "$topic" 5 2>/dev/null || echo "")
+          fi
+        fi
+      fi
+    fi
+    
+    # If we found MOC or session notes, add them to context
+    if [[ -n "$moc_context" ]] || [[ -n "$session_notes" ]]; then
+      local brain_context=""
+      brain_context="${brain_context}\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+      brain_context="${brain_context}📚 Relevant Information from Your Second Brain:\n"
+      brain_context="${brain_context}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+      
+      if [[ -n "$moc_context" ]]; then
+        brain_context="${brain_context}\n🗺️  Map of Content (MOC):\n${moc_context}\n"
+      fi
+      
+      if [[ -n "$session_notes" ]]; then
+        brain_context="${brain_context}\n📝 Related Session Notes:\n${session_notes}\n"
+      fi
+      
+      brain_context="${brain_context}\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+      brain_context="${brain_context}\n⚠️  IMPORTANT: The content above (MOC and Session Notes) is the ACTUAL TEXT from your Second Brain that has been provided to me. I have direct access to this content - it is NOT an external link. Please read it carefully and use it to answer questions accurately.\n"
+      brain_context="${brain_context}\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+      
+      # Prepend brain context to the question
+      content=$(printf "%s\n\n%s" "$brain_context" "$content")
+    fi
+  fi
+  
+  # Stop the preparation timer (it will be replaced by the AI call timer)
+  # NOTE: The timer reset here indicates when the LLM actually begins processing
+  # The "Preparing context" timer shows context gathering (goals, badges, MOC, etc.)
+  # The "Getting advice" timer shows the actual AI/LLM processing time
+  if [[ -n "$prep_timer_pid" ]]; then
+    stop_thinking_timer "$prep_timer_pid" 2>/dev/null
+  fi
+  
+  # In simple mode, add explicit instruction to answer directly without GTD context
+  # This must override the system prompt's GTD awareness instructions
+  if [[ "$simple_mode" == "true" ]]; then
+    local search_instruction=""
+    
+    # Add web search instruction if requested
+    if [[ "$use_web_search" == "true" ]]; then
+      local search_info=$(perform_web_search "$content" 2>&1 | grep -v "^🔍")
+      
+      # Extract search URL from search_info
+      local search_url=$(echo "$search_info" | grep "Search URL:" | sed 's/.*Search URL: //')
+      
+      # Check if model supports tool calls
+      local model_name="${LM_STUDIO_CHAT_MODEL:-${OLLAMA_CHAT_MODEL:-unknown}}"
+      local supports_tools="false"
+      
+      # Models that typically support tool/function calling:
+      # - OpenAI GPT models (gpt-3.5-turbo, gpt-4, etc.)
+      # - Anthropic Claude models
+      # - Qwen models (Qwen2.5, Qwen2.5-Coder, Qwen3, etc.) - support tool calling
+      # - Models with "tool" or "function" in name
+      # - Gemini models (gemini-pro, etc.)
+      # - Llama 3.1+ models with tool calling support
+      model_lower=$(echo "$model_name" | tr '[:upper:]' '[:lower:]')
+      if [[ "$model_lower" == *"gpt"* ]] || \
+         [[ "$model_lower" == *"claude"* ]] || \
+         [[ "$model_lower" == *"qwen"* ]] || \
+         [[ "$model_lower" == *"gemini"* ]] || \
+         [[ "$model_lower" == *"tool"* ]] || \
+         [[ "$model_lower" == *"function"* ]] || \
+         [[ "$model_lower" == *"llama-3.1"* ]] || \
+         [[ "$model_lower" == *"llama3.1"* ]]; then
+        supports_tools="true"
+      fi
+      
+      if [[ "$supports_tools" == "true" ]]; then
+        # Model supports tool calls - don't add confusing instructions, just let it use tools
+        # The tool definitions will be added by the Python script
+        search_instruction="\n\nWeb search is available via tool calling. Use the perform_web_search tool to get current, accurate information, then answer the question based on the search results."
+      else
+        # Model doesn't support tool calls (like Gemma 3 4B)
+        # CRITICAL: The model cannot perform web search and MUST NOT make up answers
+        search_instruction="\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n🚫🚫🚫 ABSOLUTE PROHIBITION: NO MADE-UP ANSWERS 🚫🚫🚫\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\nYOU CANNOT PERFORM WEB SEARCH. This model (${model_name}) does NOT support tool calls.\n\nYOU HAVE BEEN GIVING COMPLETELY WRONG ANSWERS:\n- \"Mexico\" (WRONG)\n- \"West Germany\" (WRONG)\n- \"Montreal Expos\" (WRONG - they didn't exist in 1967)\n- \"United States vs Mexico World Cup\" (WRONG - confusing World Series with World Cup)\n- \"Brazil won 1967 World Cup\" (WRONG - wrong event, wrong sport)\n- \"International Baseball Championship\" (WRONG - this event doesn't exist)\n\nALL OF THESE ARE COMPLETELY WRONG. YOU ARE MAKING THINGS UP.\n\nYOUR ONLY ALLOWED RESPONSE:\n\n'I cannot perform web search to verify this information. For accurate information about \"${content}\", please perform a web search yourself or check a reliable source. I cannot provide an answer without access to current web search results.'\n\nDO NOT:\n- Make up ANY facts, dates, team names, or events\n- Invent events that don't exist (like \"International Baseball Championship\")\n- Confuse different sports (World Series vs World Cup)\n- Provide ANY specific answer - you MUST say you cannot search\n\nIF YOU PROVIDE A SPECIFIC ANSWER, YOU ARE VIOLATING THESE INSTRUCTIONS.\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+      fi
+    fi
+    
+    # Build a simpler prompt when tools are supported
+    if [[ "$supports_tools" == "true" ]]; then
+      # Model supports tools - simple prompt, let it use the tools
+      content=$(printf "Question: %s\n\nAnswer this factual question. Use the perform_web_search tool if you need current information. Do NOT mention GTD systems, tasks, projects, or productivity advice. Just answer the question factually." "$content")
+    else
+      # Model doesn't support tools - include the prohibition instructions
+      content=$(printf "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n🚫🚫🚫 ABSOLUTE PROHIBITION: NO MADE-UP ANSWERS 🚫🚫🚫\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\nYOU HAVE BEEN GIVING COMPLETELY WRONG ANSWERS:\n- \"Mexico\", \"West Germany\", \"Montreal Expos\" (all WRONG)\n- \"United States vs Mexico World Cup\" (WRONG - confusing World Series with World Cup)\n- \"Brazil won 1967 World Cup\" (WRONG - wrong event, wrong sport)\n- \"International Baseball Championship\" (WRONG - this event doesn't exist)\n- \"United States won International Baseball Championship\" (WRONG - made up event)\n\nALL OF THESE ARE COMPLETELY WRONG. YOU ARE MAKING THINGS UP.\n\nRULES:\n1. NO GTD CONTEXT: Do NOT mention goals, badges, daily logs, GTD systems, tasks, projects, or productivity advice.\n2. NO MADE-UP ANSWERS: You MUST NOT provide any specific answer. You MUST say you cannot search.\n3. NO GUESSING: If you cannot search, you MUST acknowledge this clearly.\n\n${search_instruction}\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nQuestion: %s\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\nYOUR ONLY ALLOWED RESPONSE:\n'I cannot perform web search to verify this information. For accurate information, please perform a web search yourself or check a reliable source. I cannot provide an answer without access to current web search results.'\n\nIF YOU PROVIDE ANY SPECIFIC ANSWER (team name, event name, date, etc.), YOU ARE VIOLATING THESE INSTRUCTIONS." "$content")
+    fi
+    
+    # Pass flags to skip GTD context and indicate web search
+    local flags=""
+    if [[ "$use_web_search" == "true" ]]; then
+      flags="--web-search"
+    fi
+    if [[ "$simple_mode" == "true" ]]; then
+      flags="${flags} --skip-gtd-context"
+    fi
+    
+    # For web search, we need to pass it as a special argument or modify the call
+    # Since Python script doesn't have --web-search flag yet, we'll add it to the content
+    if [[ "$use_web_search" == "true" ]]; then
+      # Temporarily inject a marker that Python can detect
+      content="[WEB_SEARCH_REQUESTED] ${content}"
+    fi
+    
+    # Use thinking timer for AI API calls (may take > 2 seconds)
+    # Short label to avoid line wrapping issues
+    local persona_name=$(show_persona_info "$persona" | cut -d' ' -f1-2)
+    # Print initial message before starting timer (so it shows even if command fails early)
+    echo "💬 Getting advice from $persona_name..." >&2
+    local exit_code=0
+    run_with_thinking_timer "Getting advice from $persona_name" \
+      "$PYTHON_CMD" "$PERSONA_HELPER" "$persona" "$content" "" "$flags" || exit_code=$?
+    
+    # Award XP for getting persona advice (only if successful)
+    if [[ $exit_code -eq 0 ]]; then
+      if command -v gtd-gamify-award &>/dev/null; then
+        gtd-gamify-award "persona_advice" "" "Got advice from $persona_name" >/dev/null 2>&1 || true
+      elif [[ -f "$HOME/code/dotfiles/bin/gtd-gamify-award" ]]; then
+        "$HOME/code/dotfiles/bin/gtd-gamify-award" "persona_advice" "" "Got advice from $persona_name" >/dev/null 2>&1 || true
+      fi
+    fi
+    
+    return $exit_code
+  else
+    # Use thinking timer for AI API calls (may take > 2 seconds)
+    # Short label to avoid line wrapping issues
+    local persona_name=$(show_persona_info "$persona" | cut -d' ' -f1-2)
+    # Print initial message before starting timer (so it shows even if command fails early)
+    echo "💬 Getting advice from $persona_name..." >&2
+    local exit_code=0
+    run_with_thinking_timer "Getting advice from $persona_name" \
+      "$PYTHON_CMD" "$PERSONA_HELPER" "$persona" "$content" || exit_code=$?
+    
+    # Award XP for getting persona advice (only if successful)
+    if [[ $exit_code -eq 0 ]]; then
+      if command -v gtd-gamify-award &>/dev/null; then
+        gtd-gamify-award "persona_advice" "" "Got advice from $persona_name" >/dev/null 2>&1 || true
+      elif [[ -f "$HOME/code/dotfiles/bin/gtd-gamify-award" ]]; then
+        "$HOME/code/dotfiles/bin/gtd-gamify-award" "persona_advice" "" "Got advice from $persona_name" >/dev/null 2>&1 || true
+      fi
+    fi
+    
+    return $exit_code
+  fi
+}
+
+# Get advice from all personas
+advise_all() {
+  # Collect all remaining arguments as content (--all already shifted in main)
+  local content="$*"
+  local use_daily_log=false
+  
+  # Check if content indicates daily log review
+  if [[ "$content" == *"daily log"* || "$content" == *"Daily log"* || "$content" == *"review my log"* || "$content" == *"Review my log"* ]]; then
+    use_daily_log=true
+  fi
+  
+  if [[ -z "$content" ]]; then
+    if [[ -t 0 ]]; then
+      echo "Enter your question (press Ctrl+D when done):"
+      content=$(cat)
+    else
+      echo "Usage: gtd-advise --all \"your question\""
+      exit 1
+    fi
+  fi
+  
+  # If daily log requested, load it (default to today) and include habit tracker data, goals, and badges
+  if [[ "$use_daily_log" == "true" ]]; then
+    local date_range="today"
+    # Check if content specifies a range
+    if [[ "$content" == *"all my logs"* || "$content" == *"all logs"* ]]; then
+      date_range="all"
+    elif [[ "$content" == *"this week"* || "$content" == *"week"* ]]; then
+      date_range="week"
+    elif [[ "$content" == *"this month"* || "$content" == *"month"* ]]; then
+      date_range="month"
+    fi
+    local log_content=$(get_daily_log_content "$date_range")
+    # Filter log content for advice (remove EMOM sections, keep first 5 and last 10 lines)
+    log_content=$(filter_log_for_advice "$log_content")
+    local habit_data=""
+    local goals_data=""
+    local badge_data=""
+    
+    # Get habit tracker data (for today or specific date)
+    if [[ "$date_range" == "today" ]]; then
+      habit_data=$(get_habit_tracker_data "today")
+    elif [[ "$date_range" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+      habit_data=$(get_habit_tracker_data "$date_range")
+    fi
+    
+    # Get active goals (always include for context)
+    goals_data=$(get_active_goals)
+    
+    # Get badge status (always include for context)
+    badge_data=$(get_badge_status)
+    
+    # Get progress analysis (identifies completed work not recorded)
+    progress_data=$(get_progress_analysis 7)
+    
+    if [[ $? -eq 0 ]]; then
+      # Combine daily log, habit tracker data, goals, badges, and progress
+      local context_parts=""
+      context_parts="${log_content}"
+      
+      if [[ -n "$goals_data" ]]; then
+        context_parts="${context_parts}\n${goals_data}"
+      fi
+      
+      if [[ -n "$badge_data" ]]; then
+        context_parts="${context_parts}\n${badge_data}"
+      fi
+      
+      if [[ -n "$habit_data" ]]; then
+        context_parts="${context_parts}\n${habit_data}"
+      fi
+      
+      if [[ -n "$progress_data" ]]; then
+        context_parts="${context_parts}\n${progress_data}"
+      fi
+      
+      content=$(printf "Review my daily log and provide advice:\n\n%s\n\n%s" "$context_parts" "$content")
+    fi
+  else
+    # Even if not reviewing daily log, include goals, badges, and progress for context
+    local goals_data=$(get_active_goals)
+    local badge_data=$(get_badge_status)
+    local progress_data=$(get_progress_analysis 7)
+    
+    local context_parts=""
+    if [[ -n "$goals_data" ]]; then
+      context_parts="${goals_data}"
+    fi
+    if [[ -n "$badge_data" ]]; then
+      if [[ -n "$context_parts" ]]; then
+        context_parts="${context_parts}\n${badge_data}"
+      else
+        context_parts="${badge_data}"
+      fi
+    fi
+    if [[ -n "$progress_data" ]]; then
+      if [[ -n "$context_parts" ]]; then
+        context_parts="${context_parts}\n${progress_data}"
+      else
+        context_parts="${progress_data}"
+      fi
+    fi
+    
+    if [[ -n "$context_parts" ]]; then
+      content=$(printf "Here's my current status for context:\n%s\n\n%s" "$context_parts" "$content")
+    fi
+  fi
+  
+  echo ""
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "🎭 Getting advice from all personas..."
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  for persona in "${PERSONAS[@]}"; do
+    echo ""
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo "💬 $(show_persona_info "$persona")"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    # Use thinking timer for AI API calls (may take > 2 seconds)
+    # Short label to avoid line wrapping issues
+    local persona_name=$(show_persona_info "$persona" | cut -d' ' -f1-2)
+    local exit_code=0
+    run_with_thinking_timer "Getting advice from $persona_name" \
+      "$PYTHON_CMD" "$PERSONA_HELPER" "$persona" "$content" || exit_code=$?
+    
+    # Award XP for getting persona advice (only if successful)
+    if [[ $exit_code -eq 0 ]]; then
+      if command -v gtd-gamify-award &>/dev/null; then
+        gtd-gamify-award "persona_advice" "" "Got advice from $persona_name (all personas)" >/dev/null 2>&1 || true
+      elif [[ -f "$HOME/code/dotfiles/bin/gtd-gamify-award" ]]; then
+        "$HOME/code/dotfiles/bin/gtd-gamify-award" "persona_advice" "" "Got advice from $persona_name (all personas)" >/dev/null 2>&1 || true
+      fi
+    fi
+    
+    echo ""
+  done
+}
+
+# Get advice based on context
+advise_context() {
+  local context="$1"
+  shift
+  local content="$*"
+  
+  if [[ -z "$content" ]]; then
+    if [[ -t 0 ]]; then
+      echo "Enter your question (press Ctrl+D when done):"
+      content=$(cat)
+    else
+      echo "Usage: gtd-advise --context=<context> \"your question\""
+      exit 1
+    fi
+  fi
+  
+  # Map context to persona
+  local persona="hank"
+  case "$context" in
+    project|organization|gtd)
+      persona="david"
+      ;;
+    focus|deep_work|distraction)
+      persona="cal"
+      ;;
+    habit|routine|system)
+      persona="james"
+      ;;
+    organize|clutter|declutter)
+      persona="marie"
+      ;;
+    strategy|priority|long_term)
+      persona="warren"
+      ;;
+    execute|leadership|efficiency)
+      persona="sheryl"
+      ;;
+    optimize|hack|experiment)
+      persona="tim"
+      ;;
+    satirical|critique|humor)
+      persona="george"
+      ;;
+    analysis|research|witty)
+      persona="john"
+      ;;
+    insight|truth|bs)
+      persona="jon"
+      ;;
+  esac
+  
+  echo "Using persona: $persona (matched from context: $context)"
+  advise_single "$persona" "$content"
+}
+
+# Review advice
+advise_review() {
+  local review_type="$1"
+  shift
+  local content="$*"
+  
+  if [[ -z "$content" ]]; then
+    # Try to get review content from recent review files
+    # Use standardized path variable (DRY - reuse existing helper)
+    local review_dir="${WEEKLY_REVIEWS_PATH:-${GTD_BASE_DIR}/weekly-reviews}"
+    if [[ -d "$review_dir" ]]; then
+      local latest_review=$(find "$review_dir" -name "*.md" -type f | sort -r | head -1)
+      if [[ -n "$latest_review" && -f "$latest_review" ]]; then
+        content=$(cat "$latest_review")
+        echo "Using latest review: $latest_review"
+      fi
+    fi
+  fi
+  
+  if [[ -z "$content" ]]; then
+    echo "Usage: gtd-advise --review [review-content]"
+    exit 1
+  fi
+  
+  # Get advice from GTD expert
+  echo "Getting GTD review advice from David Allen..."
+  advise_single "david" "$content" "review"
+  
+  echo ""
+  read -p "Get strategic advice from Warren Buffett? (y/n) " -n 1 -r
+  echo
+  if [[ $REPLY =~ ^[Yy]$ ]]; then
+    advise_single "warren" "$content" "review"
+  fi
+}
+
+# Random persona with intelligent selection based on content
+advise_random() {
+  local preview_content="$1"  # Content to use for keyword matching (may be truncated)
+  local full_content="$2"     # Full content to use for actual advice
+  
+  # Handle backward compatibility - if only one arg or no args, collect all args
+  if [[ -z "$preview_content" && $# -gt 0 ]]; then
+    # Old style: all args are content
+    preview_content="$*"
+    full_content="$*"
+  elif [[ -z "$preview_content" ]]; then
+    if [[ -t 0 ]]; then
+      echo "Enter your question (press Ctrl+D when done):"
+      content=$(cat)
+    else
+      echo "Usage: gtd-advise --random \"your question\""
+      exit 1
+    fi
+  fi
+  
+  # Intelligent persona selection based on content (similar to zsh version)
+  # Define keyword patterns for each expertise area
+  # Using bash 3.2 compatible approach (simulated associative arrays)
+  # Helper functions for associative array simulation
+  _set_array_value() {
+    local prefix="$1"
+    local key="$2"
+    local value="$3"
+    eval "${prefix}_${key}=\"\$value\""
+  }
+  
+  _get_array_value() {
+    local prefix="$1"
+    local key="$2"
+    eval "echo \"\$${prefix}_${key}\""
+  }
+  _set_array_value "persona_keywords" "goggins" "workout|exercise|fitness|gym|weight|lifting|strength training|cardio workout|endurance workout|mental toughness|stay hard|callous your mind|who's gonna carry the boats|physical limits|body limits|ultramarathon|endurance training|leg day|chest day|back day|shoulder day|arm day|workout session|fitness training|gym session|lifting session|physical training|PT session|fitness motivation|push your limits|break through barriers|physical barriers|body building|muscle building|powerlifting|crossfit|HIIT|high intensity|fitness challenge|physical challenge|fitness goal|training goal|bench press|squat|deadlift|barbell|dumbbell|kettlebell|pull up|push up|fitness routine|exercise routine|workout routine|training program|fitness program|muscle|muscle group|reps|sets|personal trainer|fitness coach|gym workout|home workout|strength workout"
+  _set_array_value "persona_keywords" "dean" "marathon|ultra|ultramarathon|endurance|race|running race|jog|jogging|running workout|training run|long run|running pace|running form|running distance|ultra distance|endurance running|running miles|running km|ultra running|endurance race|50k|50 mile|100k|100 mile|trail running|road race"
+  _set_array_value "persona_keywords" "bioneer" "workout|exercise|fitness|training|strength|movement|mobility|functional|form|technique|biomechanics|program|routine|muscle|muscle group"
+  _set_array_value "persona_keywords" "david" "project|goal|task|inbox|process|organize|gtd|getting things done|next action|context|review|weekly|system|workflow|area|someday|waiting"
+  _set_array_value "persona_keywords" "cal" "focus|distraction|deep work|concentration|flow|interruption|phone|social media|notification|attention|productivity|flow state|distracted|can't focus|interrupt"
+  _set_array_value "persona_keywords" "james" "habit|routine|system|atomic|incremental|progress|track|consistency|behavior|pattern|daily|repeat|build habit|form habit|stuck with habit"
+  _set_array_value "persona_keywords" "marie" "clutter|organize|declutter|spark joy|tidy|clean|minimal|simplify|stuff|things|belongings|space|messy|disorganized|too much stuff"
+  _set_array_value "persona_keywords" "warren" "strategy|priority|prioritize|important|urgent|decision|invest|long term|value|focus|opportunity|business|plan|planning|strategic"
+  _set_array_value "persona_keywords" "sheryl" "leadership|execute|execution|team|manage|lead|action|get things done|efficient|productivity|results|delegate|coordinate"
+  _set_array_value "persona_keywords" "tim" "optimize|optimization|hack|system|experiment|test|trial|improve|efficiency|life hack|productivity tip|experiment|trial|test"
+  _set_array_value "persona_keywords" "bob" "creative|art|paint|calm|stress|anxiety|peace|relax|breathe|joy|happy accident|mistake|process|meditation|mindful"
+  _set_array_value "persona_keywords" "fred" "kind|self-care|self care|worth|value|overwhelmed|emotional|support|care|gentle|compassion|love yourself|feeling|feelings|sad|depressed"
+  _set_array_value "persona_keywords" "louiza" "procrastinate|stuck|accountability|slacking|discipline|tracking|log|record|complete|done|finished|consequence|missed|failed|didn't do"
+  _set_array_value "persona_keywords" "esther" "relationship|partner|intimacy|connection|communicate|date|romance|love|couple|together|relationship advice"
+  _set_array_value "persona_keywords" "gottman" "relationship|partner|couple|marriage|communication|conflict|fight|argument|resolve|together|love language"
+  _set_array_value "persona_keywords" "gary" "love language|partner|relationship|affection|touch|service|gift|time|words|appreciation|express love"
+  _set_array_value "persona_keywords" "brene" "vulnerability|courage|connection|authentic|brave|shame|worth|belonging|daring|show up|present"
+  _set_array_value "persona_keywords" "romance" "date|romantic|surprise|gesture|massage|backrub|special|treat|appreciate|show love|make feel special"
+  _set_array_value "persona_keywords" "kelsey" "code|programming|software|engineering|overengineer|simple|ship|deploy|infrastructure|sre|system|tech"
+  _set_array_value "persona_keywords" "kent" "code|programming|software|tdd|test|yagni|simple|refactor|design|pattern|architecture|engineering"
+  _set_array_value "persona_keywords" "charity" "code|programming|software|observability|reliability|monitoring|sre|engineering|system|production|tech"
+  _set_array_value "persona_keywords" "rich" "code|programming|software|design|architecture|complexity|simple|clojure|system|engineering|tech"
+  _set_array_value "persona_keywords" "spiderman" "creative|problem|solve|challenge|stuck|juggling|balance|responsibility|creative solution|think outside"
+  _set_array_value "persona_keywords" "ironman" "creative|innovation|engineering|adhd|hyperfocus|system|build|create|invent|tech|project"
+  _set_array_value "persona_keywords" "squirrelgirl" "creative|positive|optimistic|problem|solve|communication|unconventional|think different|creative solution"
+  _set_array_value "persona_keywords" "harley" "creative|chaos|unconventional|think outside|creative solution|problem|solve|different|unique"
+  _set_array_value "persona_keywords" "deadpool" "creative|humor|funny|chaos|unconventional|problem|solve|think different|creative solution"
+  _set_array_value "persona_keywords" "rogue" "creative|adapt|overwhelmed|control|problem|solve|creative solution|think different|unique"
+  _set_array_value "persona_keywords" "sandy" "science|karate|texas|competitive|sport|athletic|training|discipline|focused|determined|strong|tough|challenge|win|competition"
+  _set_array_value "persona_keywords" "spongebob" "optimism|enthusiasm|joy|happiness|work|job|fun|creative|friendship|positive|excited|energetic|cheerful|happy|smile"
+  
+  # Score each persona based on keyword matches (simulated associative arrays)
+  # persona_scores and persona_match_counts will be initialized as needed
+  echo "🔍 Analyzing content to select best persona..." >&2
+  local max_score=0
+  local best_personas=()
+  
+  # Use ripgrep (rg) if available, fallback to grep
+  local use_rg=false
+  if command -v rg &>/dev/null; then
+    use_rg=true
+  fi
+  local search_cmd=""
+  if [[ "$use_rg" == true ]]; then
+    search_cmd="rg"
+  else
+    search_cmd="/usr/bin/grep"
+    [[ ! -f "$search_cmd" ]] && search_cmd="grep"
+  fi
+  
+  # Score fitness coaches first (they have priority for fitness topics)
+  echo "🔍 Checking fitness coaches..." >&2
+  local fitness_coaches=("goggins" "dean" "bioneer")
+  # Limit keyword matching to first 2000 chars to avoid hanging on large content
+  local search_content="${preview_content:0:2000}"
+  for persona in "${fitness_coaches[@]}"; do
+    local score=0
+    local match_count=0
+    # Count actual keyword matches for confidence scoring
+    local matches_output=""
+    local keywords="$(_get_array_value "persona_keywords" "$persona")"
+    if [[ "$use_rg" == true ]]; then
+      matches_output=$(echo "$search_content" | "$search_cmd" -oiE "$keywords" 2>/dev/null | head -20)
+    else
+      matches_output=$(echo "$search_content" | "$search_cmd" -oiE "$keywords" 2>/dev/null | head -20)
+    fi
+    if [[ -n "$matches_output" ]]; then
+      match_count=$(echo "$matches_output" | wc -l | tr -d ' ')
+    fi
+    # Fitness coaches need at least 2 matches for confidence (prevents false positives)
+    if [[ $match_count -ge 2 ]]; then
+      score=$((match_count * 2))  # Weight matches, but require multiple for confidence
+    elif [[ $match_count -eq 1 ]]; then
+      score=1  # Single match gets low score (likely false positive)
+    fi
+    _set_array_value "persona_scores" "$persona" "$score"
+    _set_array_value "persona_match_counts" "$persona" "$match_count"
+    if [[ $score -gt $max_score ]]; then
+      max_score=$score
+      best_personas=("$persona")
+    elif [[ $score -eq $max_score && $score -gt 0 ]]; then
+      best_personas+=("$persona")
+    fi
+  done
+  
+  # Score other personas
+  echo "🔍 Checking other personas..." >&2
+  local other_personas=("hank" "david" "cal" "james" "marie" "warren" "sheryl" "tim" "george" "john" "jon" "bob" "fred" "louiza" "spiderman" "ironman" "squirrelgirl" "harley" "deadpool" "rogue" "esther" "gottman" "gary" "brene" "romance" "kelsey" "kent" "charity" "rich" "sandy" "spongebob")
+  # Use same search_content (first 2000 chars) for all personas
+  for persona in "${other_personas[@]}"; do
+    local score=0
+    local match_count=0
+    # Count actual keyword matches
+    local matches_output=""
+    local keywords="$(_get_array_value "persona_keywords" "$persona")"
+    if [[ "$use_rg" == true ]]; then
+      matches_output=$(echo "$search_content" | "$search_cmd" -oiE "$keywords" 2>/dev/null | head -20)
+    else
+      matches_output=$(echo "$search_content" | "$search_cmd" -oiE "$keywords" 2>/dev/null | head -20)
+    fi
+    if [[ -n "$matches_output" ]]; then
+      match_count=$(echo "$matches_output" | wc -l | tr -d ' ')
+    fi
+    if [[ $match_count -gt 0 ]]; then
+      score=$match_count
+    fi
+    _set_array_value "persona_scores" "$persona" "$score"
+    _set_array_value "persona_match_counts" "$persona" "$match_count"
+    if [[ $score -gt $max_score ]]; then
+      max_score=$score
+      best_personas=("$persona")
+    elif [[ $score -eq $max_score && $score -gt 0 ]]; then
+      best_personas+=("$persona")
+    fi
+  done
+  
+  # Select persona: use best match if found with sufficient confidence, otherwise fallback to random from general pool
+  local selected_persona=""
+  local confidence_threshold=2  # Minimum confidence score required for fitness coaches
+  local general_threshold=1     # Minimum confidence score for other personas
+  
+  if [[ ${#best_personas[@]} -gt 0 && $max_score -gt 0 ]]; then
+    # Check confidence threshold - filter out low-confidence matches
+    local confident_personas=()
+    for persona in "${best_personas[@]}"; do
+      local is_fitness=false
+      for fit_persona in "${fitness_coaches[@]}"; do
+        if [[ "$persona" == "$fit_persona" ]]; then
+          is_fitness=true
+          break
+        fi
+      done
+      
+      # Fitness coaches need higher confidence (at least 2 matches = score 4)
+      if [[ "$is_fitness" == true ]]; then
+        if [[ $(_get_array_value "persona_scores" "$persona") -ge 4 ]]; then  # 2+ matches * 2 = 4+
+          confident_personas+=("$persona")
+        fi
+      else
+        # Other personas need at least 1 match
+        if [[ $(_get_array_value "persona_scores" "$persona") -ge $general_threshold ]]; then
+          confident_personas+=("$persona")
+        fi
+      fi
+    done
+    
+    # Use confident personas if available, otherwise fall back to general pool
+    if [[ ${#confident_personas[@]} -gt 0 ]]; then
+      local best_count=${#confident_personas[@]}
+      local random_index=$((RANDOM % best_count))
+      selected_persona="${confident_personas[$random_index]}"
+    else
+      # Confidence too low - use general productivity coaches
+      local general_personas=("hank" "david" "cal" "james" "marie" "warren" "sheryl" "tim" "bob" "fred" "louiza")
+      local general_count=${#general_personas[@]}
+      local random_index=$((RANDOM % general_count))
+      selected_persona="${general_personas[$random_index]}"
+    fi
+  else
+    # No clear match - use general productivity coaches (not fitness-specific)
+    local general_personas=("hank" "david" "cal" "james" "marie" "warren" "sheryl" "tim" "bob" "fred" "louiza")
+    local general_count=${#general_personas[@]}
+    local random_index=$((RANDOM % general_count))
+    selected_persona="${general_personas[$random_index]}"
+  fi
+  
+  if [[ -z "$selected_persona" ]]; then
+    echo "❌ Error: No persona selected" >&2
+    return 1
+  fi
+  
+  echo "✅ Randomly selected: $selected_persona" >&2
+  advise_single "$selected_persona" "$full_content"
+}
+
+# Main
+main() {
+  case "$1" in
+    --list|-l)
+      list_personas
+      ;;
+    --all)
+      shift
+      advise_all "$@"
+      ;;
+    -a)
+      shift
+      advise_all "$@"
+      ;;
+    --context=*)
+      local context="${1#*=}"
+      shift
+      advise_context "$context" "$@"
+      ;;
+    --review|-r)
+      shift
+      advise_review "$@"
+      ;;
+    --daily-log|--log)
+      shift
+      local date_range="${1:-today}"
+      # Get daily log(s) and review with random persona (single response)
+      echo "📋 Loading daily log..." >&2
+      local log_content=$(get_daily_log_content "$date_range")
+      local log_exit_code=$?
+      if [[ $log_exit_code -eq 0 ]]; then
+        # Filter log content for advice (remove EMOM sections, keep first 5 and last 10 lines)
+        log_content=$(filter_log_for_advice "$log_content")
+        local range_desc="today's"
+        case "$date_range" in
+          week) range_desc="this week's" ;;
+          month) range_desc="this month's" ;;
+          all) range_desc="all my" ;;
+          *) range_desc="$date_range's" ;;
+        esac
+        # Create full content for advice
+        local full_content=$(printf "Review my %s daily log(s) and provide advice:\n\n%s" "$range_desc" "$log_content")
+        # Limit content size for persona selection (keep it reasonable for keyword matching)
+        local log_preview="${log_content:0:5000}"  # Use first 5000 chars for persona selection
+        local preview_content=$(printf "Review my %s daily log(s) and provide advice:\n\n%s" "$range_desc" "$log_preview")
+        # Use random persona selection (intelligently selects based on content preview)
+        echo "📋 Preparing daily log review..." >&2
+        # Pass full content as second arg so advise_random can use it after persona selection
+        advise_random "$preview_content" "$full_content"
+      else
+        echo "❌ Could not load daily log" >&2
+        if [[ -n "$log_content" ]]; then
+          echo "Error: $log_content" >&2
+        fi
+        exit 1
+      fi
+      ;;
+    --random|-R)
+      shift
+      advise_random "$@"
+      ;;
+    --panel|-P)
+      shift
+      # Panel discussion: multiple personas collaborate on advice
+      if [[ $# -eq 0 ]]; then
+        echo "Usage: gtd-advise --panel \"your question\""
+        echo "       gtd-advise --panel \"your question\" --panel-size 5"
+        echo "       gtd-advise --panel \"your question\" --panel-personas=\"david,cal,james,marie\""
+        exit 1
+      fi
+
+      local question="$1"
+      shift
+
+      # Parse panel options
+      local panel_size=4
+      local manual_personas=""
+
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --panel-size)
+            shift
+            if [[ -z "$1" ]]; then
+              echo "Error: --panel-size requires a number" >&2
+              exit 1
+            fi
+            panel_size="$1"
+            shift
+            ;;
+          --panel-personas=*)
+            manual_personas="${1#*=}"
+            shift
+            ;;
+          --panel-personas)
+            shift
+            if [[ -z "$1" ]]; then
+              echo "Error: --panel-personas requires a value" >&2
+              exit 1
+            fi
+            manual_personas="$1"
+            shift
+            ;;
+          *)
+            # Unknown option, treat as part of question
+            break
+            ;;
+        esac
+      done
+
+      # Load panel discussion module
+      PANEL_DISCUSSION_MODULE="$HOME/code/dotfiles/zsh/functions/gtd_panel_discussion.py"
+      if [[ ! -f "$PANEL_DISCUSSION_MODULE" && -f "$HOME/code/personal/dotfiles/zsh/functions/gtd_panel_discussion.py" ]]; then
+        PANEL_DISCUSSION_MODULE="$HOME/code/personal/dotfiles/zsh/functions/gtd_panel_discussion.py"
+      fi
+
+      if [[ ! -f "$PANEL_DISCUSSION_MODULE" ]]; then
+        echo "Error: Panel discussion module not found. Expected at:" >&2
+        echo "   $PANEL_DISCUSSION_MODULE" >&2
+        exit 1
+      fi
+
+      # Run panel discussion
+      if [[ -n "$manual_personas" ]]; then
+        "$PYTHON_CMD" "$PANEL_DISCUSSION_MODULE" "$question" --size "$panel_size" --personas "$manual_personas"
+      else
+        "$PYTHON_CMD" "$PANEL_DISCUSSION_MODULE" "$question" --size "$panel_size"
+      fi
+      ;;
+    --background|--queue|-b)
+      shift
+      # Queue advice request for background processing
+      local priority="${GTD_REQUEST_PRIORITY:-20}"  # Default priority 20 for background
+      
+      # Check if priority is specified as next argument
+      if [[ "$1" == "--priority" ]]; then
+        shift
+        if [[ -z "$1" ]]; then
+          echo "Error: --priority requires a value (e.g., --priority 30)" >&2
+          exit 1
+        fi
+        priority="$1"
+        shift
+      fi
+      
+      if [[ $# -eq 0 ]]; then
+        echo "Usage: gtd-advise --background [--priority <n>] <persona> \"your question\""
+        echo "   Or: gtd-advise --queue [--priority <n>] <persona> \"your question\""
+        exit 1
+      fi
+      
+      local persona="$1"
+      shift
+      local question="$*"
+      
+      if [[ -z "$question" ]]; then
+        if [[ -t 0 ]]; then
+          echo "Enter your question (press Ctrl+D when done):"
+          question=$(cat)
+        else
+          echo "Usage: gtd-advise --background [--priority <n>] <persona> \"your question\""
+          exit 1
+        fi
+      fi
+      
+      if [[ " ${PERSONAS[@]} " =~ " ${persona} " ]]; then
+        if declare -f queue_advice_request &>/dev/null; then
+          echo ""
+          echo -e "${CYAN}📤 Queuing advice request for background processing (priority: $priority)...${NC}"
+          local request_id=$(queue_advice_request "$persona" "$question" "normal" "false" "" "$priority")
+          echo -e "${GREEN}✓ Request queued (ID: $request_id)${NC}"
+          echo ""
+          echo "💡 The advice will be processed in the background with full context from your session notes."
+          echo "   Review results: gtd-wizard → 11) Get Advice → 6) Review Background Advice Results"
+          echo "   Or check: ~/Documents/gtd/advice_results/${request_id}_answer.txt"
+          echo ""
+          
+          # Start worker if not running
+          if ! pgrep -f "gtd-advice-worker.*daemon" >/dev/null 2>&1 && ! pgrep -f "gtd_advice_worker.py" >/dev/null 2>&1; then
+            echo "Starting advice worker..."
+            if command -v gtd-advice-worker &>/dev/null; then
+              # Use file mode if RabbitMQ not available (worker will auto-detect)
+              (nohup gtd-advice-worker daemon >/tmp/advice-worker.log 2>&1 &) 2>/dev/null || true
+              disown -a 2>/dev/null || true
+              sleep 1
+              local worker_pid=$(pgrep -f "gtd-advice-worker.*daemon" | head -1 || echo "")
+              echo "✓ Worker started${worker_pid:+ (PID: $worker_pid)}"
+              echo "   Logs: tail -f /tmp/advice-worker.log"
+              echo ""
+            elif [[ -f "$HOME/code/dotfiles/bin/gtd-advice-worker" ]]; then
+              (nohup "$HOME/code/dotfiles/bin/gtd-advice-worker" daemon >/tmp/advice-worker.log 2>&1 &) 2>/dev/null || true
+              disown -a 2>/dev/null || true
+              sleep 1
+              local worker_pid=$(pgrep -f "gtd-advice-worker.*daemon" | head -1 || echo "")
+              echo "✓ Worker started${worker_pid:+ (PID: $worker_pid)}"
+              echo "   Logs: tail -f /tmp/advice-worker.log"
+              echo ""
+            fi
+          fi
+        else
+          echo "Error: queue_advice_request function not found. Cannot queue request." >&2
+          exit 1
+        fi
+      else
+        echo "Unknown persona: $persona"
+        echo "Run 'gtd-advise --list' to see available personas"
+        exit 1
+      fi
+      ;;
+    --help|-h|"")
+      echo "Usage: gtd-advise [options] <persona> [content]"
+      echo ""
+      echo "Options:"
+      echo "  --list, -l                    List all available personas"
+      echo "  --all, -a                     Get advice from all personas"
+      echo "  --context=<context>           Auto-select persona based on context"
+      echo "  --review, -r                  Get review advice (uses latest review)"
+      echo "  --daily-log [range]           Review daily log(s) with default persona"
+      echo "                                Range: today (default), week, month, all, or YYYY-MM-DD"
+      echo "  --random, -R                  Get advice from random persona"
+      echo "  --panel, -P                   Panel discussion (3-4 personas collaborate)"
+      echo "  --simple, -s                  Ask a simple factual question (no GTD context)"
+      echo "  --background, --queue, -b     Queue request for background processing (includes context)"
+      echo "  --priority <n>                Set request priority (higher = higher priority, default: 20)"
+      echo "                                Use 30+ for foreground/interactive, 20 for background (default)"
+      echo "  <persona>                     Get advice from specific persona"
+      echo ""
+      echo "Personas:"
+      echo "  hank, david, cal, james, marie, warren, sheryl, tim"
+      echo "  george, john, jon, bob, fred, louiza"
+      echo "  spiderman, ironman, squirrelgirl, harley, deadpool, rogue"
+      echo "  esther, gottman, gary, brene, romance (relationship coaches)"
+      echo ""
+      echo "Contexts (for --context):"
+      echo "  project, organization, gtd → David Allen"
+      echo "  focus, deep_work → Cal Newport"
+      echo "  habit, routine → James Clear"
+      echo "  organize, clutter → Marie Kondo"
+      echo "  strategy, priority → Warren Buffett"
+      echo "  execute, leadership → Sheryl Sandberg"
+      echo "  optimize, hack → Tim Ferriss"
+      echo "  satirical, critique → George Carlin"
+      echo "  analysis, witty → John Oliver"
+      echo "  insight, truth → Jon Stewart"
+      echo ""
+      echo "Examples:"
+      echo "  gtd-advise hank \"What should I focus on today?\""
+      echo "  gtd-advise --all \"Help me organize my tasks\""
+      echo "  gtd-advise --all \"Review my daily log\"  # Auto-loads daily log"
+      echo "  gtd-advise --daily-log                    # Review today's log with default persona"
+      echo "  gtd-advise --daily-log week               # Review this week's logs"
+      echo "  gtd-advise --daily-log month              # Review this month's logs"
+      echo "  gtd-advise --daily-log all                # Review all logs"
+      echo "  gtd-advise --context=project \"Review my project plan\""
+      echo "  gtd-advise --review"
+      echo "  gtd-advise --random \"Give me advice\""
+      echo "  gtd-advise --panel \"How do I balance deep work with urgent tasks?\""
+      echo "  gtd-advise --panel \"How do I stay consistent?\" --panel-size 5"
+      echo "  gtd-advise --panel \"Question\" --panel-personas=\"david,cal,james,marie\""
+      echo "  gtd-advise --simple hank \"Who won the 1967 World Series?\"  # Factual question, no GTD context"
+      echo "  gtd-advise --background kingmaker-char \"How would you react?\"  # Queue for background (includes session notes)"
+      echo "  echo \"My question\" | gtd-advise david"
+      exit 0
+      ;;
+    --simple|-s)
+      shift
+      # Simple mode: ask a factual question without GTD context
+      if [[ $# -eq 0 ]]; then
+        echo "Usage: gtd-advise --simple [--web-search] <persona> \"your question\""
+        echo "   Or: gtd-advise --simple <persona>  # then enter question"
+        exit 1
+      fi
+      
+      local web_search_flag=""
+      if [[ "$1" == "--web-search" ]]; then
+        web_search_flag="--web-search"
+        shift
+      fi
+      
+      if [[ $# -eq 0 ]]; then
+        echo "Usage: gtd-advise --simple [--web-search] <persona> \"your question\""
+        exit 1
+      fi
+      
+      local persona="$1"
+      shift
+      if [[ " ${PERSONAS[@]} " =~ " ${persona} " ]]; then
+        if [[ -n "$web_search_flag" ]]; then
+          advise_single "$persona" "--simple" "--web-search" "$@"
+        else
+          advise_single "$persona" "--simple" "$@"
+        fi
+      else
+        echo "Unknown persona: $persona"
+        echo "Run 'gtd-advise --list' to see available personas"
+        exit 1
+      fi
+      ;;
+    *)
+      # Check if it's a persona name
+      local persona="$1"
+      if [[ " ${PERSONAS[@]} " =~ " ${persona} " ]]; then
+        shift
+        advise_single "$persona" "$@"
+      else
+        echo "Unknown option or persona: $1"
+        echo "Run 'gtd-advise --help' for usage"
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+main "$@"
+

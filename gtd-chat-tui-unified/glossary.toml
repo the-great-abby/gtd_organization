@@ -1,0 +1,99 @@
+[[entry]]
+term = "capture"
+category = "core_flows"
+definition = "Add an item to the inbox (quick capture). Tool: capture(description). No triage yet—just \"get it out of your head.\""
+
+[[entry]]
+term = "inbox"
+category = "core_flows"
+definition = "Unsorted, uncaptured items. Process via: complete, delete, reference, someday, project, task."
+
+[[entry]]
+term = "daily log"
+category = "core_flows"
+definition = "Date-based stream of timestamped entries (one file per day). Append-only. Used for reflection, then optionally turned into tasks."
+
+[[entry]]
+term = "log entry"
+category = "core_flows"
+definition = "One timestamped line (or short block) in the daily log. Created by user or by add_daily_log_entry(entry) after conversation."
+
+[[entry]]
+term = "context"
+category = "core_flows"
+definition = "Current GTD state the model or agent can read: what now, dashboard, inbox count, today's log. Tool: get_gtd_context(max_chars)."
+
+[[entry]]
+term = "conversational logging"
+category = "conversational_logging"
+definition = "Using conversation (curiosity, follow-up questions) to get enough detail from the user so a log entry or next action is useful—instead of accepting a one-line blur."
+
+[[entry]]
+term = "probe"
+category = "conversational_logging"
+definition = "Ask one or two short, curious follow-ups (e.g. \"What stood out about that?\", \"What would make this worth remembering later?\") to surface more context before logging or suggesting tasks."
+
+[[entry]]
+term = "brevity as a signal"
+category = "conversational_logging"
+definition = "A very short user message often means \"I'm not sure what to say\" or \"I'm testing if you'll engage,\" not \"I have nothing to add.\" Invite more with curiosity, not forms."
+
+[[entry]]
+term = "probe then log"
+category = "conversational_logging"
+definition = "After 1–2 rounds of follow-ups, when there's enough for a useful log entry, offer to add it and call add_daily_log_entry."
+
+[[entry]]
+term = "log → tasks"
+category = "conversational_logging"
+definition = "Turn log content into task suggestions or created tasks. Tool: suggest_tasks_from_daily_log(date, mode) with review (suggestions only) or create_high_confidence (create tasks)."
+
+[[entry]]
+term = "ponder"
+category = "chat_and_ponder"
+definition = "Background reflection cycle (no user in the loop). Reads today's log, inbox, dashboard; may call save_memory. Surfaces one \"insight to surface\" to the user when idle."
+
+[[entry]]
+term = "soul / persona"
+category = "chat_and_ponder"
+definition = "Named persona (e.g. from SOUL.md or souls/*.md) used for advice or chat. Affects tone and focus."
+
+[[entry]]
+term = "save memory"
+category = "chat_and_ponder"
+definition = "Persist something learned about the user for future sessions. Tool: save_memory(content). Stored in bot_memories.toml; content capped (e.g. one short sentence)."
+
+[[entry]]
+term = "insight to surface"
+category = "chat_and_ponder"
+definition = "One line the ponder model outputs for the user to see (e.g. a nudge or suggestion). Extracted from the model reply and shown in the TUI."
+
+[[entry]]
+term = "GTD API"
+category = "system_and_api"
+definition = "HTTP API (gtd-organization-system) for capture, what now, dashboard, inbox, daily log, tasks, projects, runbooks, skills. Default port 8765."
+
+[[entry]]
+term = "Chat API"
+category = "system_and_api"
+definition = "Chat server (gtd-chat-tui-unified) for completions, ponder, queue. Default port 5050."
+
+[[entry]]
+term = "skill (GTD)"
+category = "system_and_api"
+definition = "A SKILL.md in gtd-organization-system/mcp/skills/ that gets injected into prompts (e.g. conversational-logging, gtd-api) when conditions match."
+
+[[entry]]
+term = "runbook"
+category = "system_and_api"
+definition = "A guided multi-step flow (e.g. process-inbox-flow-runbook, daily-log-review-runbook). Steps can ask questions and drive actions."
+
+[[entry]]
+term = "brag book / wins"
+category = "chat_and_ponder"
+definition = "Record of wins the system can share with the human: insights surfaced (ponder), memories saved (save_memory). Stored in brag_book.toml; list via TUI command \"brag\" or \"wins\". The system can reference it to say what it has helped with."
+
+[[entry]]
+term = "ponder respondent"
+category = "chat_and_ponder"
+definition = "A soul that takes a turn adding an insight after each ponder cycle (PONDER_RESPONDENT_SOULS). Ponder isn't alone—souls converse with it; respondent sees ponder's reflection and adds one short insight for the human."

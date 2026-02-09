@@ -1,0 +1,11 @@
+# Optional: use on Linux when host.docker.internal gets "connection refused".
+# The container shares the host network, so 127.0.0.1:8765 reaches the API on the host.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.linux-host.yml run --rm gtd-tui
+# On Mac/Windows, host network does not share the host's localhost; use host.docker.internal instead.
+
+services:
+  gtd-tui:
+    network_mode: host
+    environment:
+      GTD_API_URL: http://127.0.0.1:8765
+      OLLAMA_HOST: http://127.0.0.1:11434

@@ -1,0 +1,43 @@
+# Daily Log Configuration
+# AI backend to use: "lmstudio" or "ollama" (default: "lmstudio")
+AI_BACKEND="lmstudio"
+
+# LM Studio API endpoint (used when AI_BACKEND="lmstudio")
+LM_STUDIO_URL="http://localhost:1234/v1/chat/completions"
+
+# Ollama Configuration (used when AI_BACKEND="ollama")
+# Ollama default port is 11434, uses OpenAI-compatible API
+OLLAMA_URL="http://localhost:11434/v1/chat/completions"
+OLLAMA_CHAT_MODEL="gemma2:1b"
+
+# Daily log directory (default: ~/Documents/daily_logs)
+DAILY_LOG_DIR="$HOME/Documents/daily_logs"
+
+# LM Studio model for chat/completions (optional, can be left empty to use "local-model" which uses whatever is loaded)
+# Examples: "google/gemma-3-12b", "openai/gpt-oss-20b", or leave empty to use the currently loaded model
+#LM_STUDIO_CHAT_MODEL=""
+
+# LM Studio model for embeddings (optional, for future use)
+# Examples: "text-embedding-nomic-embed-text-v1.5", "text-embedding-embeddinggemma-300m-qat"
+#LM_STUDIO_EMBEDDING_MODEL=""
+
+#LM_STUDIO_CHAT_MODEL="google/gemma-3-1b"
+#LM_STUDIO_EMBEDDING_MODEL="nomic-embed-text-v2-moe-GGUF"
+
+# Your name (for personalized reminders from Hank)
+NAME="Abby"
+
+# Maximum tokens for Hank's responses (default: 1200, increase if responses get cut off)
+MAX_TOKENS="1200"
+
+# Request timeout in seconds (default: 60 for local systems, can be increased for slower models)
+# When timeout is reached, the connection is closed and request is cancelled
+LM_STUDIO_TIMEOUT="120"  # Increased to 120 seconds for planning operations
+
+# Daily log sync method (second-brain, cloud, git)
+# second-brain: Sync to Second Brain directory (uses Obsidian sync automatically)
+# cloud: Use cloud storage path (set DAILY_LOG_CLOUD_PATH)
+# git: Use git repository (set DAILY_LOG_GIT_PATH)
+DAILY_LOG_SYNC_METHOD="second-brain"
+
+DAILY_LOG_DIR_WORK="$HOME/Documents/daily_logs"

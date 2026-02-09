@@ -1,0 +1,1588 @@
+#!/bin/bash
+# Universal GTD Gamification System
+# Tracks XP, levels, achievements, streaks, and quests for all GTD activities
+
+# Source common environment (PATH setup)
+COMMON_ENV="$HOME/code/dotfiles/zsh/common_env.sh"
+if [[ ! -f "$COMMON_ENV" && -f "$HOME/code/personal/dotfiles/zsh/common_env.sh" ]]; then
+  COMMON_ENV="$HOME/code/personal/dotfiles/zsh/common_env.sh"
+fi
+if [[ -f "$COMMON_ENV" ]]; then
+  source "$COMMON_ENV"
+fi
+
+# Load GTD config
+GTD_CONFIG_FILE="$HOME/.gtd_config"
+if [[ -f "$HOME/code/dotfiles/zsh/.gtd_config" ]]; then
+  GTD_CONFIG_FILE="$HOME/code/dotfiles/zsh/.gtd_config"
+elif [[ -f "$HOME/code/personal/dotfiles/zsh/.gtd_config" ]]; then
+  GTD_CONFIG_FILE="$HOME/code/personal/dotfiles/zsh/.gtd_config"
+fi
+
+if [[ -f "$GTD_CONFIG_FILE" ]]; then
+  source "$GTD_CONFIG_FILE"
+fi
+
+# Source common GTD helpers (DRY - reuse existing helpers)
+GTD_COMMON="$HOME/code/dotfiles/bin/gtd-common.sh"
+if [[ ! -f "$GTD_COMMON" && -f "$HOME/code/personal/dotfiles/bin/gtd-common.sh" ]]; then
+  GTD_COMMON="$HOME/code/personal/dotfiles/bin/gtd-common.sh"
+fi
+if [[ -f "$GTD_COMMON" ]]; then
+  source "$GTD_COMMON"
+else
+  echo "Warning: gtd-common.sh not found. Some features may not work." >&2
+fi
+
+# GTD_BASE_DIR is already set by init_gtd_paths in gtd-common.sh (DRY - reuse existing helper)
+GAMIFICATION_DIR="${GTD_BASE_DIR}/.gtd/gamification"
+GAMIFICATION_FILE="${GAMIFICATION_DIR}/gamification.json"
+STATS_FILE="${GAMIFICATION_DIR}/stats.json"
+
+# Colors
+CYAN='\033[0;36m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+MAGENTA='\033[0;35m'
+RED='\033[0;31m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+# Get date command
+get_date_cmd() {
+  if [[ -x "/usr/bin/date" ]]; then
+    echo "/usr/bin/date"
+  elif [[ -x "/bin/date" ]]; then
+    echo "/bin/date"
+  else
+    echo "date"
+  fi
+}
+
+DATE_CMD=$(get_date_cmd)
+
+# Initialize gamification system
+init_gamification() {
+  mkdir -p "$GAMIFICATION_DIR"
+  chmod 755 "$GAMIFICATION_DIR" 2>/dev/null || true
+  
+  if [[ ! -f "$GAMIFICATION_FILE" ]]; then
+    cat > "$GAMIFICATION_FILE" <<EOF
+{
+  "xp": 0,
+  "level": 1,
+  "total_xp": 0,
+  "created": "$($DATE_CMD -Iseconds)",
+  "last_updated": "$($DATE_CMD -Iseconds)",
+  "achievements": [],
+  "achievements_unlocked": [],
+  "badges": {},
+  "badges_lost": [],
+  "badges_recovered": [],
+  "custom_badges": {},
+  "badge_suggestions": [],
+  "streaks": {
+    "daily_logging": 0,
+    "task_completion": 0,
+    "review": 0,
+    "exercise": 0
+  },
+  "longest_streaks": {
+    "daily_logging": 0,
+    "task_completion": 0,
+    "review": 0,
+    "exercise": 0
+  },
+  "last_activity": {
+    "daily_logging": null,
+    "task_completion": null,
+    "review": null,
+    "exercise": null
+  },
+  "quests": {
+    "daily": null,
+    "weekly": null,
+    "monthly": null
+  },
+  "quests_completed": [],
+    "stats": {
+    "tasks_completed": 0,
+    "habits_completed": 0,
+    "projects_completed": 0,
+    "reviews_completed": 0,
+    "daily_logs": 0,
+    "exercise_sessions": 0,
+    "wizard_uses": 0
+  }
+}
+EOF
+    # Ensure file has proper permissions
+    chmod 644 "$GAMIFICATION_FILE" 2>/dev/null || true
+  fi
+  
+  if [[ ! -f "$STATS_FILE" ]]; then
+    cat > "$STATS_FILE" <<EOF
+{
+  "daily_xp": {},
+  "weekly_xp": {},
+  "monthly_xp": {},
+  "activity_history": []
+}
+EOF
+    # Ensure stats file has proper permissions
+    chmod 644 "$STATS_FILE" 2>/dev/null || true
+  fi
+}
+
+# Get gamification data
+get_gamification_data() {
+  if [[ ! -f "$GAMIFICATION_FILE" ]]; then
+    init_gamification
+  fi
+  cat "$GAMIFICATION_FILE"
+}
+
+# Save gamification data
+save_gamification_data() {
+  local data="$1"
+  
+  # Ensure directory exists with proper permissions
+  mkdir -p "$GAMIFICATION_DIR"
+  chmod 755 "$GAMIFICATION_DIR" 2>/dev/null || true
+  
+  # Update last_updated timestamp
+  local updated=$($DATE_CMD -Iseconds)
+  data=$(echo "$data" | sed "s/\"last_updated\": \"[^\"]*\"/\"last_updated\": \"$updated\"/")
+  
+  # Use Python for atomic JSON write (prevents corruption)
+  # Write data to temp file first, then Python reads it
+  local temp_input="${GAMIFICATION_FILE}.input.$$"
+  echo "$data" > "$temp_input" 2>/dev/null || {
+    echo "Error: Could not write to temp input file" >&2
+    return 1
+  }
+  
+  python3 <<PYTHON_SAVE
+import json
+import os
+
+file_path = "$GAMIFICATION_FILE"
+temp_input = "$temp_input"
+temp_file = f"{file_path}.tmp.{os.getpid()}"
+
+try:
+    # Read JSON from temp input file
+    with open(temp_input, 'r') as f:
+        data = json.load(f)
+    
+    # Write to temp file first
+    with open(temp_file, 'w') as f:
+        json.dump(data, f, indent=2)
+    
+    # Atomic move
+    os.replace(temp_file, file_path)
+    
+    # Set permissions
+    os.chmod(file_path, 0o644)
+    
+    # Clean up temp input file
+    if os.path.exists(temp_input):
+        os.remove(temp_input)
+except Exception as e:
+    # Clean up temp files on error
+    if os.path.exists(temp_file):
+        os.remove(temp_file)
+    if os.path.exists(temp_input):
+        os.remove(temp_input)
+    raise
+PYTHON_SAVE
+  
+  # Clean up temp input if Python didn't
+  rm -f "$temp_input" 2>/dev/null || true
+}
+
+# Calculate XP needed for level (cumulative XP to reach that level)
+calculate_xp_for_level() {
+  local level=$1
+  if [[ $level -le 1 ]]; then
+    echo 0
+  elif [[ $level -le 10 ]]; then
+    echo $(((level - 1) * 100))
+  else
+    # Level 10 requires 900 XP cumulative
+    # After level 10, each level requires 20% more XP than the previous
+    local cumulative=900
+    local xp_per_level=1000
+    for ((i=11; i<=level; i++)); do
+      cumulative=$((cumulative + xp_per_level))
+      xp_per_level=$((xp_per_level * 12 / 10))  # 20% increase
+    done
+    echo $cumulative
+  fi
+}
+
+# Award XP
+award_xp() {
+  local amount="$1"
+  local reason="$2"
+  local activity_type="${3:-general}"
+  
+  local data=$(get_gamification_data)
+  local current_xp=$(echo "$data" | grep -o '"xp": [0-9]*' | grep -o '[0-9]*' || echo "0")
+  local total_xp=$(echo "$data" | grep -o '"total_xp": [0-9]*' | grep -o '[0-9]*' || echo "0")
+  local current_level=$(echo "$data" | grep -o '"level": [0-9]*' | grep -o '[0-9]*' || echo "1")
+  
+  local new_xp=$((current_xp + amount))
+  local new_total_xp=$((total_xp + amount))
+  
+  # Calculate correct level based on total XP (not just increment by 1)
+  # Use Python to calculate the correct level
+  local new_level=$(python3 <<PYTHON_LEVEL
+def xp_for_level(lvl):
+    """Returns the total XP needed to reach level lvl"""
+    if lvl <= 1:
+        return 0
+    elif lvl <= 10:
+        return (lvl - 1) * 100
+    else:
+        cumulative = 900  # XP for level 10
+        xp_per_level = 1000
+        for i in range(11, min(lvl + 1, 200)):  # Cap at level 200
+            cumulative += xp_per_level
+            xp_per_level = int(xp_per_level * 1.2)
+            if xp_per_level > 1000000000:  # Safety check
+                break
+        return cumulative
+
+def level_from_xp(total_xp):
+    """Calculate what level you should be based on total XP"""
+    if total_xp < 0:
+        return 1
+    level = 1
+    while level < 200:  # Reasonable upper limit
+        xp_needed = xp_for_level(level + 1)
+        if total_xp < xp_needed:
+            break
+        level += 1
+    return level
+
+print(level_from_xp($new_total_xp))
+PYTHON_LEVEL
+)
+  
+  # Update data
+  data=$(echo "$data" | sed "s/\"xp\": $current_xp/\"xp\": $new_xp/")
+  data=$(echo "$data" | sed "s/\"total_xp\": $total_xp/\"total_xp\": $new_total_xp/")
+  data=$(echo "$data" | sed "s/\"level\": $current_level/\"level\": $new_level/")
+  
+  save_gamification_data "$data"
+  
+  # Track daily XP
+  local today=$($DATE_CMD +"%Y-%m-%d" 2>/dev/null | tr -d '\n' || date +"%Y-%m-%d")
+  local stats_data=$(cat "$STATS_FILE" 2>/dev/null || echo '{"daily_xp": {}}')
+  local daily_xp=$(echo "$stats_data" | grep -o "\"$today\": [0-9]*" | grep -o '[0-9]*' || echo "0")
+  # Ensure daily_xp is numeric
+  if ! [[ "$daily_xp" =~ ^[0-9]+$ ]]; then
+    daily_xp=0
+  fi
+  local new_daily_xp=$((daily_xp + amount))
+  
+  if echo "$stats_data" | grep -q "\"$today\""; then
+    stats_data=$(echo "$stats_data" | sed "s/\"$today\": $daily_xp/\"$today\": $new_daily_xp/")
+  else
+    stats_data=$(echo "$stats_data" | sed "s/\"daily_xp\": {/\"daily_xp\": {\n    \"$today\": $new_daily_xp,/")
+  fi
+  echo "$stats_data" > "$STATS_FILE"
+  
+  # Check for level up
+  if [[ $new_level -gt $current_level ]]; then
+    echo ""
+    echo -e "${BOLD}${GREEN}🎉 LEVEL UP! You're now Level $new_level!${NC}"
+    echo ""
+    check_achievements
+  else
+    echo -e "${GREEN}+${amount} XP${NC} (${reason})"
+    # Check badges after awarding XP (but don't show output unless something changes)
+    check_badges > /dev/null 2>&1 || true
+  fi
+  
+  return 0
+}
+
+# Update streak
+update_streak() {
+  local streak_type="$1"  # daily_logging, task_completion, review, exercise
+  local data=$(get_gamification_data)
+  local today=$($DATE_CMD +"%Y-%m-%d")
+  local yesterday=$($DATE_CMD -v-1d +"%Y-%m-%d" 2>/dev/null || $DATE_CMD -d "yesterday" +"%Y-%m-%d" 2>/dev/null || echo "")
+  
+  local last_date=$(echo "$data" | grep -o "\"$streak_type\": \"[^\"]*\"" | cut -d'"' -f4 || echo "")
+  local current_streak=$(echo "$data" | grep -o "\"$streak_type\": [0-9]*" | grep -o '[0-9]*' || echo "0")
+  local longest_streak=$(echo "$data" | grep -o "\"$streak_type\": [0-9]*" | grep -o '[0-9]*' || echo "0")
+  
+  # Fix: Get streaks from correct location
+  current_streak=$(echo "$data" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('streaks', {}).get('$streak_type', 0))" 2>/dev/null || echo "0")
+  longest_streak=$(echo "$data" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('longest_streaks', {}).get('$streak_type', 0))" 2>/dev/null || echo "0")
+  last_date=$(echo "$data" | python3 -c "import sys, json; d=json.load(sys.stdin); print(d.get('last_activity', {}).get('$streak_type') or '')" 2>/dev/null || echo "")
+  
+  local new_streak=$current_streak
+  
+  if [[ "$last_date" == "$today" ]]; then
+    # Already done today, no change
+    new_streak=$current_streak
+  elif [[ "$last_date" == "$yesterday" ]] || [[ -z "$last_date" ]]; then
+    # Continue streak
+    new_streak=$((current_streak + 1))
+  else
+    # Streak broken, reset to 1
+    new_streak=1
+  fi
+  
+  if [[ $new_streak -gt $longest_streak ]]; then
+    longest_streak=$new_streak
+  fi
+  
+  # Update using Python for proper JSON handling
+  python3 <<EOF
+import json
+import sys
+from datetime import datetime
+
+with open("$GAMIFICATION_FILE", "r") as f:
+    data = json.load(f)
+
+if "streaks" not in data:
+    data["streaks"] = {}
+if "longest_streaks" not in data:
+    data["longest_streaks"] = {}
+if "last_activity" not in data:
+    data["last_activity"] = {}
+
+data["streaks"]["$streak_type"] = $new_streak
+data["longest_streaks"]["$streak_type"] = $longest_streak
+data["last_activity"]["$streak_type"] = "$today"
+
+with open("$GAMIFICATION_FILE", "w") as f:
+    json.dump(data, f, indent=2)
+EOF
+  
+  echo "$new_streak"
+}
+
+# Check and unlock achievements
+check_achievements() {
+  local data=$(get_gamification_data)
+  
+  # Use Python for proper JSON parsing
+  python3 <<PYTHON_SCRIPT
+import json
+import sys
+from datetime import datetime
+
+with open("$GAMIFICATION_FILE", "r") as f:
+    data = json.load(f)
+
+level = data.get("level", 1)
+total_xp = data.get("total_xp", 0)
+stats = data.get("stats", {})
+streaks = data.get("streaks", {})
+unlocked = data.get("achievements_unlocked", [])
+badges = data.get("badges", {})
+badges_lost = data.get("badges_lost", [])
+badges_recovered = data.get("badges_recovered", [])
+
+tasks_completed = stats.get("tasks_completed", 0)
+habits_completed = stats.get("habits_completed", 0)
+projects_completed = stats.get("projects_completed", 0)
+reviews_completed = stats.get("reviews_completed", 0)
+daily_logs = stats.get("daily_logs", 0)
+exercise_sessions = stats.get("exercise_sessions", 0)
+wizard_uses = stats.get("wizard_uses", 0)
+
+daily_logging_streak = streaks.get("daily_logging", 0)
+task_streak = streaks.get("task_completion", 0)
+review_streak = streaks.get("review", 0)
+exercise_streak = streaks.get("exercise", 0)
+
+achievements = [
+    ("first_task", "First Task", "Completed your first task", 5, tasks_completed >= 1),
+    ("ten_tasks", "Getting Started", "Completed 10 tasks", 25, tasks_completed >= 10),
+    ("fifty_tasks", "Productive", "Completed 50 tasks", 50, tasks_completed >= 50),
+    ("hundred_tasks", "Task Master", "Completed 100 tasks", 100, tasks_completed >= 100),
+    ("five_hundred_tasks", "Productivity Legend", "Completed 500 tasks", 250, tasks_completed >= 500),
+    ("thousand_tasks", "Task Champion", "Completed 1000 tasks", 500, tasks_completed >= 1000),
+    
+    ("first_habit", "Habit Forming", "Completed your first habit", 10, habits_completed >= 1),
+    ("hundred_habits", "Habit Master", "Completed 100 habits", 75, habits_completed >= 100),
+    ("five_hundred_habits", "Habit Legend", "Completed 500 habits", 200, habits_completed >= 500),
+    
+    ("first_project", "Project Starter", "Completed your first project", 50, projects_completed >= 1),
+    ("five_projects", "Project Manager", "Completed 5 projects", 100, projects_completed >= 5),
+    ("ten_projects", "Project Master", "Completed 10 projects", 200, projects_completed >= 10),
+    ("twenty_five_projects", "Project Legend", "Completed 25 projects", 500, projects_completed >= 25),
+    
+    ("first_review", "Reflective", "Completed your first review", 25, reviews_completed >= 1),
+    ("seven_reviews", "Weekly Warrior", "Completed 7 reviews", 50, reviews_completed >= 7),
+    ("thirty_reviews", "Review Master", "Completed 30 reviews", 150, reviews_completed >= 30),
+    
+    ("log_streak_3", "Building Habit", "3-day logging streak", 20, daily_logging_streak >= 3),
+    ("log_streak_7", "Week Warrior", "7-day logging streak", 50, daily_logging_streak >= 7),
+    ("log_streak_30", "Month Master", "30-day logging streak", 200, daily_logging_streak >= 30),
+    ("log_streak_100", "Centurion", "100-day logging streak", 500, daily_logging_streak >= 100),
+    ("log_streak_365", "Year Warrior", "365-day logging streak", 1000, daily_logging_streak >= 365),
+    
+    ("task_streak_7", "Task Streak", "7-day task completion streak", 50, task_streak >= 7),
+    ("task_streak_30", "Task Master", "30-day task completion streak", 200, task_streak >= 30),
+    
+    ("exercise_streak_7", "Fitness Week", "7-day exercise streak", 75, exercise_streak >= 7),
+    ("exercise_streak_30", "Fitness Month", "30-day exercise streak", 300, exercise_streak >= 30),
+    
+    ("level_5", "Halfway There", "Reached level 5", 100, level >= 5),
+    ("level_10", "Double Digits", "Reached level 10", 250, level >= 10),
+    ("level_25", "Quarter Century", "Reached level 25", 750, level >= 25),
+    ("level_50", "Golden Level", "Reached level 50", 2000, level >= 50),
+    
+    ("first_exercise", "Getting Active", "Logged your first exercise", 15, exercise_sessions >= 1),
+    ("ten_exercises", "Fitness Enthusiast", "Logged 10 exercise sessions", 50, exercise_sessions >= 10),
+    ("fifty_exercises", "Fitness Champion", "Logged 50 exercise sessions", 200, exercise_sessions >= 50),
+    
+    ("first_wizard", "Wizard Starter", "Used wizard for the first time", 5, wizard_uses >= 1),
+    ("wizard_10", "Wizard Apprentice", "Used wizard 10 times", 25, wizard_uses >= 10),
+    ("wizard_50", "Wizard Regular", "Used wizard 50 times", 75, wizard_uses >= 50),
+    ("wizard_100", "Wizard Master", "Used wizard 100 times", 150, wizard_uses >= 100),
+    ("wizard_500", "Wizard Legend", "Used wizard 500 times", 500, wizard_uses >= 500),
+]
+
+new_achievements = []
+for achievement_id, name, desc, xp, should_unlock in achievements:
+    if should_unlock and achievement_id not in unlocked:
+        unlocked.append(achievement_id)
+        new_achievements.append((achievement_id, name, desc, xp))
+
+# Award XP for all new achievements first
+total_achievement_xp = sum(xp for _, _, _, xp in new_achievements)
+if total_achievement_xp > 0:
+    data["total_xp"] = data.get("total_xp", 0) + total_achievement_xp
+    data["xp"] = data.get("xp", 0) + total_achievement_xp
+
+# Check for level up
+def xp_for_level(lvl):
+    """Returns the total XP needed to reach level lvl"""
+    if lvl <= 1:
+        return 0
+    elif lvl <= 10:
+        return (lvl - 1) * 100
+    else:
+        cumulative = 900  # XP for level 10
+        xp_per_level = 1000
+        for i in range(11, min(lvl + 1, 200)):  # Cap at level 200
+            cumulative += xp_per_level
+            xp_per_level = int(xp_per_level * 1.2)
+            if xp_per_level > 1000000000:  # Safety check
+                break
+        return cumulative
+
+def level_from_xp(total_xp):
+    """Calculate what level you should be based on total XP"""
+    if total_xp < 0:
+        return 1
+    level = 1
+    while level < 200:  # Reasonable upper limit
+        xp_needed = xp_for_level(level + 1)
+        if total_xp < xp_needed:
+            break
+        level += 1
+    return level
+
+current_level = data.get("level", 1)
+correct_level = level_from_xp(data["total_xp"])
+leveled_up = False
+
+# Update to correct level if needed (fixes stalled leveling)
+if correct_level != current_level:
+    data["level"] = correct_level
+    if correct_level > current_level:
+        leveled_up = True
+
+# Save updated data
+data["achievements_unlocked"] = unlocked
+with open("$GAMIFICATION_FILE", "w") as f:
+    json.dump(data, f, indent=2)
+
+# Print achievements
+if new_achievements:
+    for achievement_id, name, desc, xp in new_achievements:
+        print(f"\n🏆 ACHIEVEMENT UNLOCKED: {name}")
+        print(f"   {desc}")
+        print(f"   +{xp} XP bonus!")
+        print("")
+
+# Print level up if it happened
+if leveled_up:
+    print(f"\n🎉 LEVEL UP! You're now Level {data['level']}!\n")
+PYTHON_SCRIPT
+  
+  # Now check badges (earnable/loseable) - function defined below
+  check_badges
+}
+
+# Approve a custom badge suggestion
+approve_custom_badge() {
+  local suggestion_num="${1:-}"
+  
+  if [[ -z "$suggestion_num" ]] || ! [[ "$suggestion_num" =~ ^[0-9]+$ ]]; then
+    echo "❌ Please provide a suggestion number"
+    echo "   Use 'gtd-gamify custom-badge review' to see suggestions"
+    return 1
+  fi
+  
+  python3 <<PYTHON_SCRIPT
+import json
+import sys
+from datetime import datetime
+
+with open("$GAMIFICATION_FILE", "r") as f:
+    data = json.load(f)
+
+suggestions = data.get("badge_suggestions", [])
+pending = [s for s in suggestions if s.get("status") == "pending"]
+
+if not pending:
+    print("❌ No pending suggestions")
+    sys.exit(1)
+
+if int("$suggestion_num") < 1 or int("$suggestion_num") > len(pending):
+    print(f"❌ Invalid suggestion number. Choose 1-{len(pending)}")
+    sys.exit(1)
+
+suggestion = pending[int("$suggestion_num") - 1]
+
+# Create badge ID from name
+badge_id = suggestion.get("name", "").lower().replace(" ", "_").replace("-", "_")
+badge_id = "".join(c for c in badge_id if c.isalnum() or c == "_")
+
+# Add to custom badges
+if "custom_badges" not in data:
+    data["custom_badges"] = {}
+
+data["custom_badges"][badge_id] = {
+    "name": suggestion.get("name"),
+    "description": suggestion.get("description"),
+    "challenge_requirement": suggestion.get("challenge_requirement", {}),
+    "maintenance_requirement": suggestion.get("maintenance_requirement", {}),
+    "recovery_streak": suggestion.get("recovery_streak", 7),
+    "xp_bonus": suggestion.get("xp_reward", 50),
+    "created_date": datetime.now().isoformat(),
+    "suggested_by": suggestion.get("suggested_by", "unknown"),
+    "custom": True
+}
+
+# Mark suggestion as approved
+for i, s in enumerate(data["badge_suggestions"]):
+    if s == suggestion:
+        data["badge_suggestions"][i]["status"] = "approved"
+        data["badge_suggestions"][i]["approved_date"] = datetime.now().isoformat()
+        break
+
+# Save
+with open("$GAMIFICATION_FILE", "w") as f:
+    json.dump(data, f, indent=2)
+
+print(f"✅ Approved badge: {suggestion.get('name')}")
+print(f"   Badge ID: {badge_id}")
+print(f"   It will now be tracked alongside other badges!")
+PYTHON_SCRIPT
+}
+
+# Manually create a custom badge
+create_custom_badge() {
+  echo ""
+  echo "🎖️  Create Custom Badge"
+  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  
+  echo -n "Badge name: "
+  read badge_name
+  if [[ -z "$badge_name" ]]; then
+    echo "❌ Badge name required"
+    return 1
+  fi
+  
+  echo -n "Description: "
+  read badge_description
+  if [[ -z "$badge_description" ]]; then
+    echo "❌ Description required"
+    return 1
+  fi
+  
+  echo ""
+  echo "Available metrics:"
+  echo "  1) daily_logging_streak (days)"
+  echo "  2) task_streak (days)"
+  echo "  3) exercise_streak (days)"
+  echo "  4) review_streak (days)"
+  echo "  5) tasks_completed (count)"
+  echo "  6) habits_completed (count)"
+  echo "  7) projects_completed (count)"
+  echo "  8) exercise_sessions (count)"
+  echo "  9) reviews_completed (count)"
+  echo "  10) wizard_uses (count)"
+  echo ""
+  
+  echo -n "Challenge metric (1-10 or name): "
+  read challenge_metric_choice
+  local challenge_metric=""
+  local challenge_value=""
+  
+  case "$challenge_metric_choice" in
+    1) challenge_metric="daily_logging_streak" ;;
+    2) challenge_metric="task_streak" ;;
+    3) challenge_metric="exercise_streak" ;;
+    4) challenge_metric="review_streak" ;;
+    5) challenge_metric="tasks_completed" ;;
+    6) challenge_metric="habits_completed" ;;
+    7) challenge_metric="projects_completed" ;;
+    8) challenge_metric="exercise_sessions" ;;
+    9) challenge_metric="reviews_completed" ;;
+    10) challenge_metric="wizard_uses" ;;
+    *)
+      # Try to use as-is
+      challenge_metric="$challenge_metric_choice"
+      ;;
+  esac
+  
+  if [[ -z "$challenge_metric" ]]; then
+    echo "❌ Invalid metric"
+    return 1
+  fi
+  
+  echo -n "Challenge requirement value: "
+  read challenge_value
+  if [[ -z "$challenge_value" ]] || ! [[ "$challenge_value" =~ ^[0-9]+$ ]]; then
+    echo "❌ Invalid value (must be a number)"
+    return 1
+  fi
+  
+  echo -n "Maintenance requirement value (or same as challenge): "
+  read maintenance_value
+  if [[ -z "$maintenance_value" ]]; then
+    maintenance_value="$challenge_value"
+  elif ! [[ "$maintenance_value" =~ ^[0-9]+$ ]]; then
+    echo "❌ Invalid value, using challenge value"
+    maintenance_value="$challenge_value"
+  fi
+  
+  echo -n "Recovery streak (days to regain if lost, default 7): "
+  read recovery_streak
+  recovery_streak=${recovery_streak:-7}
+  if ! [[ "$recovery_streak" =~ ^[0-9]+$ ]]; then
+    recovery_streak=7
+  fi
+  
+  echo -n "XP reward (default 50): "
+  read xp_reward
+  xp_reward=${xp_reward:-50}
+  if ! [[ "$xp_reward" =~ ^[0-9]+$ ]]; then
+    xp_reward=50
+  fi
+  
+  # Create badge ID from name
+  local badge_id=$(echo "$badge_name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g' | sed 's/__*/_/g' | sed 's/^_\|_$//g')
+  
+  python3 <<PYTHON_SCRIPT
+import json
+import sys
+from datetime import datetime
+
+with open("$GAMIFICATION_FILE", "r") as f:
+    data = json.load(f)
+
+if "custom_badges" not in data:
+    data["custom_badges"] = {}
+
+# Check if badge already exists
+if "$badge_id" in data["custom_badges"]:
+    print(f"⚠️  Badge with ID '$badge_id' already exists")
+    response = input("Overwrite? (y/n): ")
+    if response.lower() != 'y':
+        print("Cancelled")
+        sys.exit(1)
+
+# Create badge
+data["custom_badges"]["$badge_id"] = {
+    "name": "$badge_name",
+    "description": "$badge_description",
+    "challenge_requirement": {"$challenge_metric": int("$challenge_value")},
+    "maintenance_requirement": {"$challenge_metric": int("$maintenance_value")},
+    "recovery_streak": int("$recovery_streak"),
+    "xp_bonus": int("$xp_reward"),
+    "created_date": datetime.now().isoformat(),
+    "suggested_by": "manual",
+    "custom": True
+}
+
+# Save
+with open("$GAMIFICATION_FILE", "w") as f:
+    json.dump(data, f, indent=2)
+
+print(f"✅ Created custom badge: $badge_name")
+print(f"   Badge ID: $badge_id")
+print(f"   Challenge: $challenge_metric >= $challenge_value")
+print(f"   Maintenance: $challenge_metric >= $maintenance_value")
+print(f"   XP Reward: $xp_reward")
+print(f"   It will now be tracked alongside other badges!")
+PYTHON_SCRIPT
+}
+
+# Reject a custom badge suggestion
+reject_custom_badge() {
+  local suggestion_num="${1:-}"
+  
+  if [[ -z "$suggestion_num" ]] || ! [[ "$suggestion_num" =~ ^[0-9]+$ ]]; then
+    echo "❌ Please provide a suggestion number"
+    echo "   Use 'gtd-gamify custom-badge review' to see suggestions"
+    return 1
+  fi
+  
+  python3 <<PYTHON_SCRIPT
+import json
+import sys
+from datetime import datetime
+
+with open("$GAMIFICATION_FILE", "r") as f:
+    data = json.load(f)
+
+suggestions = data.get("badge_suggestions", [])
+pending = [s for s in suggestions if s.get("status") == "pending"]
+
+if not pending:
+    print("❌ No pending suggestions")
+    sys.exit(1)
+
+if int("$suggestion_num") < 1 or int("$suggestion_num") > len(pending):
+    print(f"❌ Invalid suggestion number. Choose 1-{len(pending)}")
+    sys.exit(1)
+
+suggestion = pending[int("$suggestion_num") - 1]
+
+# Mark suggestion as rejected
+for i, s in enumerate(data["badge_suggestions"]):
+    if s == suggestion:
+        data["badge_suggestions"][i]["status"] = "rejected"
+        data["badge_suggestions"][i]["rejected_date"] = datetime.now().isoformat()
+        break
+
+# Save
+with open("$GAMIFICATION_FILE", "w") as f:
+    json.dump(data, f, indent=2)
+
+print(f"❌ Rejected badge suggestion: {suggestion.get('name')}")
+PYTHON_SCRIPT
+}
+
+# Check and manage badges (earnable/loseable with streak recovery)
+check_badges() {
+  python3 <<PYTHON_SCRIPT
+import json
+import sys
+from datetime import datetime, timedelta
+
+with open("$GAMIFICATION_FILE", "r") as f:
+    data = json.load(f)
+
+stats = data.get("stats", {})
+streaks = data.get("streaks", {})
+badges = data.get("badges", {})
+badges_lost = data.get("badges_lost", [])
+badges_recovered = data.get("badges_recovered", [])
+
+tasks_completed = stats.get("tasks_completed", 0)
+habits_completed = stats.get("habits_completed", 0)
+projects_completed = stats.get("projects_completed", 0)
+reviews_completed = stats.get("reviews_completed", 0)
+daily_logs = stats.get("daily_logs", 0)
+exercise_sessions = stats.get("exercise_sessions", 0)
+wizard_uses = stats.get("wizard_uses", 0)
+
+daily_logging_streak = streaks.get("daily_logging", 0)
+task_streak = streaks.get("task_completion", 0)
+review_streak = streaks.get("review", 0)
+exercise_streak = streaks.get("exercise", 0)
+
+# Badge definitions: (id, name, description, challenge_requirement, maintenance_requirement, recovery_streak, xp_bonus)
+# challenge_requirement: what you need to EARN the badge
+# maintenance_requirement: what you need to MAINTAIN the badge (or lose it)
+# recovery_streak: streak needed to regain a lost badge
+badge_definitions = [
+    # Logging badges
+    ("daily_logger", "Daily Logger", "Log every day for 7 days", {"daily_logging_streak": 7}, {"daily_logging_streak": 3}, 7, 50),
+    ("consistent_logger", "Consistent Logger", "Log every day for 30 days", {"daily_logging_streak": 30}, {"daily_logging_streak": 7}, 14, 200),
+    ("dedicated_logger", "Dedicated Logger", "Log every day for 100 days", {"daily_logging_streak": 100}, {"daily_logging_streak": 14}, 21, 500),
+    
+    # Task badges
+    ("task_warrior", "Task Warrior", "Complete tasks for 7 days straight", {"task_streak": 7}, {"task_streak": 3}, 7, 50),
+    ("task_master", "Task Master", "Complete tasks for 30 days straight", {"task_streak": 30}, {"task_streak": 7}, 14, 200),
+    ("task_champion", "Task Champion", "Complete 100 tasks", {"tasks_completed": 100}, {"task_streak": 3}, 7, 250),
+    
+    # Exercise badges
+    ("fitness_starter", "Fitness Starter", "Exercise for 7 days straight", {"exercise_streak": 7}, {"exercise_streak": 3}, 7, 75),
+    ("fitness_enthusiast", "Fitness Enthusiast", "Exercise for 30 days straight", {"exercise_streak": 30}, {"exercise_streak": 7}, 14, 300),
+    ("fitness_champion", "Fitness Champion", "Complete 50 exercise sessions", {"exercise_sessions": 50}, {"exercise_streak": 3}, 7, 200),
+    
+    # Review badges
+    ("reflective", "Reflective", "Complete 7 reviews", {"reviews_completed": 7}, {"review_streak": 3}, 7, 50),
+    ("weekly_reviewer", "Weekly Reviewer", "Complete reviews for 7 weeks straight", {"review_streak": 7}, {"review_streak": 3}, 7, 100),
+    
+    # Habit badges
+    ("habit_builder", "Habit Builder", "Complete 100 habits", {"habits_completed": 100}, {"habits_completed": 10}, 7, 75),
+    
+    # Project badges
+    ("project_manager", "Project Manager", "Complete 5 projects", {"projects_completed": 5}, {"projects_completed": 1}, 7, 100),
+    ("project_master", "Project Master", "Complete 10 projects", {"projects_completed": 10}, {"projects_completed": 2}, 14, 200),
+    
+    # Wizard badges
+    ("wizard_user", "Wizard User", "Use wizard 50 times", {"wizard_uses": 50}, {"wizard_uses": 5}, 7, 75),
+    ("wizard_master", "Wizard Master", "Use wizard 100 times", {"wizard_uses": 100}, {"wizard_uses": 10}, 14, 150),
+]
+
+# Add custom badges to badge definitions
+custom_badges = data.get("custom_badges", {})
+for badge_id, badge_data in custom_badges.items():
+    if badge_data.get("custom", False):
+        name = badge_data.get("name", badge_id)
+        desc = badge_data.get("description", "")
+        challenge_req = badge_data.get("challenge_requirement", {})
+        maintenance_req = badge_data.get("maintenance_requirement", challenge_req)
+        recovery_streak = badge_data.get("recovery_streak", 7)
+        xp_bonus = badge_data.get("xp_bonus", 50)
+        badge_definitions.append((badge_id, name, desc, challenge_req, maintenance_req, recovery_streak, xp_bonus))
+
+def check_requirement(req_dict, current_stats):
+    """Check if current stats meet requirement"""
+    for key, value in req_dict.items():
+        if key == "daily_logging_streak":
+            if current_stats["daily_logging_streak"] < value:
+                return False
+        elif key == "task_streak":
+            if current_stats["task_streak"] < value:
+                return False
+        elif key == "exercise_streak":
+            if current_stats["exercise_streak"] < value:
+                return False
+        elif key == "review_streak":
+            if current_stats["review_streak"] < value:
+                return False
+        elif key == "tasks_completed":
+            if current_stats["tasks_completed"] < value:
+                return False
+        elif key == "habits_completed":
+            if current_stats["habits_completed"] < value:
+                return False
+        elif key == "projects_completed":
+            if current_stats["projects_completed"] < value:
+                return False
+        elif key == "exercise_sessions":
+            if current_stats["exercise_sessions"] < value:
+                return False
+        elif key == "reviews_completed":
+            if current_stats["reviews_completed"] < value:
+                return False
+        elif key == "wizard_uses":
+            if current_stats["wizard_uses"] < value:
+                return False
+    return True
+
+current_stats = {
+    "daily_logging_streak": daily_logging_streak,
+    "task_streak": task_streak,
+    "exercise_streak": exercise_streak,
+    "review_streak": review_streak,
+    "tasks_completed": tasks_completed,
+    "habits_completed": habits_completed,
+    "projects_completed": projects_completed,
+    "exercise_sessions": exercise_sessions,
+    "reviews_completed": reviews_completed,
+    "wizard_uses": wizard_uses,
+}
+
+new_badges = []
+lost_badges = []
+recovered_badges = []
+
+for badge_id, name, desc, challenge_req, maintenance_req, recovery_streak, xp_bonus in badge_definitions:
+    badge_status = badges.get(badge_id, {})
+    is_earned = badge_status.get("earned", False)
+    is_lost = badge_id in badges_lost
+    
+    # Check if challenge requirement is met (earn badge)
+    if not is_earned and not is_lost:
+        if check_requirement(challenge_req, current_stats):
+            badges[badge_id] = {
+                "name": name,
+                "description": desc,
+                "earned": True,
+                "earned_date": datetime.now().isoformat(),
+                "maintenance_requirement": maintenance_req,
+                "recovery_streak": recovery_streak,
+                "xp_bonus": xp_bonus
+            }
+            new_badges.append((badge_id, name, desc, xp_bonus))
+    
+    # Check if maintenance requirement is met (keep badge)
+    elif is_earned and not is_lost:
+        if not check_requirement(maintenance_req, current_stats):
+            # Badge lost!
+            badges[badge_id]["earned"] = False
+            badges_lost.append(badge_id)
+            lost_badges.append((badge_id, name))
+    
+    # Check if recovery streak is met (regain lost badge)
+    elif is_lost:
+        # Determine which streak to check based on badge type
+        recovery_streak_met = False
+        if "logging" in badge_id or "logger" in badge_id:
+            recovery_streak_met = daily_logging_streak >= recovery_streak
+        elif "task" in badge_id:
+            recovery_streak_met = task_streak >= recovery_streak
+        elif "exercise" in badge_id or "fitness" in badge_id:
+            recovery_streak_met = exercise_streak >= recovery_streak
+        elif "review" in badge_id:
+            recovery_streak_met = review_streak >= recovery_streak
+        else:
+            # For non-streak badges, check if challenge requirement is met again
+            recovery_streak_met = check_requirement(challenge_req, current_stats)
+        
+        if recovery_streak_met:
+            # Badge recovered!
+            badges[badge_id]["earned"] = True
+            badges[badge_id]["recovered_date"] = datetime.now().isoformat()
+            if badge_id in badges_lost:
+                badges_lost.remove(badge_id)
+            if badge_id not in badges_recovered:
+                badges_recovered.append(badge_id)
+            recovered_badges.append((badge_id, name, desc, xp_bonus))
+
+# Award XP for new and recovered badges
+total_badge_xp = sum(xp for _, _, _, xp in new_badges) + sum(xp for _, _, _, xp in recovered_badges)
+if total_badge_xp > 0:
+    data["total_xp"] = data.get("total_xp", 0) + total_badge_xp
+    data["xp"] = data.get("xp", 0) + total_badge_xp
+
+# Save updated data
+data["badges"] = badges
+data["badges_lost"] = badges_lost
+data["badges_recovered"] = badges_recovered
+with open("$GAMIFICATION_FILE", "w") as f:
+    json.dump(data, f, indent=2)
+
+# Print new badges
+if new_badges:
+    for badge_id, name, desc, xp in new_badges:
+        print(f"\n🎖️  BADGE EARNED: {name}")
+        print(f"   {desc}")
+        print(f"   +{xp} XP bonus!")
+        print(f"   ⚠️  Maintain your progress to keep this badge!")
+        print("")
+
+# Print lost badges
+if lost_badges:
+    for badge_id, name in lost_badges:
+        print(f"\n⚠️  BADGE LOST: {name}")
+        print(f"   Build a streak to regain this badge!")
+        print("")
+
+# Print recovered badges
+if recovered_badges:
+    for badge_id, name, desc, xp in recovered_badges:
+        print(f"\n🔄 BADGE RECOVERED: {name}")
+        print(f"   {desc}")
+        print(f"   +{xp} XP bonus!")
+        print(f"   You earned it back through your streak!")
+        print("")
+PYTHON_SCRIPT
+}
+
+# Show badge progress
+show_badge_progress() {
+  local data=$(get_gamification_data)
+  
+  python3 <<PYTHON_SCRIPT
+import json
+import sys
+
+with open("$GAMIFICATION_FILE", "r") as f:
+    data = json.load(f)
+
+stats = data.get("stats", {})
+streaks = data.get("streaks", {})
+badges = data.get("badges", {})
+badges_lost = data.get("badges_lost", [])
+
+tasks_completed = stats.get("tasks_completed", 0)
+habits_completed = stats.get("habits_completed", 0)
+projects_completed = stats.get("projects_completed", 0)
+reviews_completed = stats.get("reviews_completed", 0)
+daily_logs = stats.get("daily_logs", 0)
+exercise_sessions = stats.get("exercise_sessions", 0)
+wizard_uses = stats.get("wizard_uses", 0)
+
+daily_logging_streak = streaks.get("daily_logging", 0)
+task_streak = streaks.get("task_completion", 0)
+review_streak = streaks.get("review", 0)
+exercise_streak = streaks.get("exercise", 0)
+
+current_stats = {
+    "daily_logging_streak": daily_logging_streak,
+    "task_streak": task_streak,
+    "exercise_streak": exercise_streak,
+    "review_streak": review_streak,
+    "tasks_completed": tasks_completed,
+    "habits_completed": habits_completed,
+    "projects_completed": projects_completed,
+    "exercise_sessions": exercise_sessions,
+    "reviews_completed": reviews_completed,
+    "wizard_uses": wizard_uses,
+}
+
+badge_definitions = [
+    ("daily_logger", "Daily Logger", "Log every day for 7 days", {"daily_logging_streak": 7}, {"daily_logging_streak": 3}, 7, 50),
+    ("consistent_logger", "Consistent Logger", "Log every day for 30 days", {"daily_logging_streak": 30}, {"daily_logging_streak": 7}, 14, 200),
+    ("dedicated_logger", "Dedicated Logger", "Log every day for 100 days", {"daily_logging_streak": 100}, {"daily_logging_streak": 14}, 21, 500),
+    ("task_warrior", "Task Warrior", "Complete tasks for 7 days straight", {"task_streak": 7}, {"task_streak": 3}, 7, 50),
+    ("task_master", "Task Master", "Complete tasks for 30 days straight", {"task_streak": 30}, {"task_streak": 7}, 14, 200),
+    ("task_champion", "Task Champion", "Complete 100 tasks", {"tasks_completed": 100}, {"task_streak": 3}, 7, 250),
+    ("fitness_starter", "Fitness Starter", "Exercise for 7 days straight", {"exercise_streak": 7}, {"exercise_streak": 3}, 7, 75),
+    ("fitness_enthusiast", "Fitness Enthusiast", "Exercise for 30 days straight", {"exercise_streak": 30}, {"exercise_streak": 7}, 14, 300),
+    ("fitness_champion", "Fitness Champion", "Complete 50 exercise sessions", {"exercise_sessions": 50}, {"exercise_streak": 3}, 7, 200),
+    ("reflective", "Reflective", "Complete 7 reviews", {"reviews_completed": 7}, {"review_streak": 3}, 7, 50),
+    ("weekly_reviewer", "Weekly Reviewer", "Complete reviews for 7 weeks straight", {"review_streak": 7}, {"review_streak": 3}, 7, 100),
+    ("habit_builder", "Habit Builder", "Complete 100 habits", {"habits_completed": 100}, {"habits_completed": 10}, 7, 75),
+    ("project_manager", "Project Manager", "Complete 5 projects", {"projects_completed": 5}, {"projects_completed": 1}, 7, 100),
+    ("project_master", "Project Master", "Complete 10 projects", {"projects_completed": 10}, {"projects_completed": 2}, 14, 200),
+    ("wizard_user", "Wizard User", "Use wizard 50 times", {"wizard_uses": 50}, {"wizard_uses": 5}, 7, 75),
+    ("wizard_master", "Wizard Master", "Use wizard 100 times", {"wizard_uses": 100}, {"wizard_uses": 10}, 14, 150),
+]
+
+def get_requirement_value(req_dict):
+    """Get the value from requirement dict"""
+    for key, value in req_dict.items():
+        return key, value
+    return None, None
+
+def get_current_value(key, stats):
+    """Get current value for a requirement key"""
+    if key == "daily_logging_streak":
+        return stats["daily_logging_streak"]
+    elif key == "task_streak":
+        return stats["task_streak"]
+    elif key == "exercise_streak":
+        return stats["exercise_streak"]
+    elif key == "review_streak":
+        return stats["review_streak"]
+    elif key == "tasks_completed":
+        return stats["tasks_completed"]
+    elif key == "habits_completed":
+        return stats["habits_completed"]
+    elif key == "projects_completed":
+        return stats["projects_completed"]
+    elif key == "exercise_sessions":
+        return stats["exercise_sessions"]
+    elif key == "reviews_completed":
+        return stats["reviews_completed"]
+    elif key == "wizard_uses":
+        return stats["wizard_uses"]
+    return 0
+
+def format_progress_bar(current, required, width=20):
+    """Create a progress bar"""
+    if required == 0:
+        return "█" * width
+    filled = int((current / required) * width) if required > 0 else 0
+    filled = min(filled, width)
+    empty = width - filled
+    return "█" * filled + "░" * empty
+
+earned_badges = []
+close_to_earning = []
+at_risk = []
+lost_badges = []
+not_started = []
+
+for badge_id, name, desc, challenge_req, maintenance_req, recovery_streak, xp_bonus in badge_definitions:
+    badge_status = badges.get(badge_id, {})
+    is_earned = badge_status.get("earned", False)
+    is_lost = badge_id in badges_lost
+    
+    if is_earned and not is_lost:
+        earned_badges.append((name, desc, xp_bonus))
+        # Check maintenance
+        maint_key, maint_value = get_requirement_value(maintenance_req)
+        if maint_key:
+            current = get_current_value(maint_key, current_stats)
+            progress = (current / maint_value * 100) if maint_value > 0 else 100
+            if progress < 100:
+                at_risk.append((name, desc, maint_key, current, maint_value, progress))
+    elif is_lost:
+        lost_badges.append((name, desc, recovery_streak))
+    else:
+        # Not earned - check progress
+        chall_key, chall_value = get_requirement_value(challenge_req)
+        if chall_key:
+            current = get_current_value(chall_key, current_stats)
+            progress = (current / chall_value * 100) if chall_value > 0 else 0
+            if progress >= 50:
+                close_to_earning.append((name, desc, chall_key, current, chall_value, progress, xp_bonus))
+            elif progress > 0:
+                not_started.append((name, desc, chall_key, current, chall_value, progress, xp_bonus))
+
+print("\n" + "="*70)
+print("🎖️  BADGE PROGRESS".center(70))
+print("="*70)
+print()
+
+if earned_badges:
+    print("✅ EARNED BADGES")
+    print("-" * 70)
+    for name, desc, xp in earned_badges:
+        print(f"  🎖️  {name}")
+        print(f"     {desc}")
+        print(f"     Reward: +{xp} XP")
+        print()
+    print()
+
+if at_risk:
+    print("⚠️  BADGES AT RISK (Need to maintain!)")
+    print("-" * 70)
+    for name, desc, key, current, required, progress in at_risk:
+        bar = format_progress_bar(current, required)
+        print(f"  ⚠️  {name}")
+        print(f"     {desc}")
+        print(f"     [{bar}] {current}/{required} ({progress:.0f}%)")
+        print(f"     ⚠️  Maintain progress to keep this badge!")
+        print()
+    print()
+
+if close_to_earning:
+    print("📈 CLOSE TO EARNING (50%+ progress)")
+    print("-" * 70)
+    for name, desc, key, current, required, progress, xp in close_to_earning:
+        bar = format_progress_bar(current, required)
+        remaining = max(0, required - current)
+        print(f"  🎯 {name}")
+        print(f"     {desc}")
+        print(f"     [{bar}] {current}/{required} ({progress:.0f}%)")
+        print(f"     {remaining} more needed - Reward: +{xp} XP")
+        print()
+    print()
+
+if not_started:
+    print("📊 IN PROGRESS")
+    print("-" * 70)
+    for name, desc, key, current, required, progress, xp in not_started:
+        bar = format_progress_bar(current, required)
+        remaining = max(0, required - current)
+        print(f"  📊 {name}")
+        print(f"     {desc}")
+        print(f"     [{bar}] {current}/{required} ({progress:.0f}%)")
+        print(f"     {remaining} more needed - Reward: +{xp} XP")
+        print()
+    print()
+
+if lost_badges:
+    print("❌ LOST BADGES (Can be regained with streaks)")
+    print("-" * 70)
+    for name, desc, recovery_streak in lost_badges:
+        print(f"  ✗ {name}")
+        print(f"     {desc}")
+        print(f"     Recover with: {recovery_streak}-day streak")
+        print()
+    print()
+
+# Show badges not started
+not_started_badges = []
+for badge_id, name, desc, challenge_req, maintenance_req, recovery_streak, xp_bonus in badge_definitions:
+    badge_status = badges.get(badge_id, {})
+    is_earned = badge_status.get("earned", False)
+    is_lost = badge_id in badges_lost
+    
+    if not is_earned and not is_lost:
+        chall_key, chall_value = get_requirement_value(challenge_req)
+        if chall_key:
+            current = get_current_value(chall_key, current_stats)
+            if current == 0:
+                not_started_badges.append((name, desc, chall_key, chall_value, xp_bonus))
+
+if not_started_badges:
+    print("🔒 NOT STARTED")
+    print("-" * 70)
+    for name, desc, key, required, xp in not_started_badges:
+        print(f"  🔒 {name}")
+        print(f"     {desc}")
+        print(f"     Requirement: {required} {key.replace('_', ' ')}")
+        print(f"     Reward: +{xp} XP")
+        print()
+    print()
+
+print("="*70)
+PYTHON_SCRIPT
+  
+  # Only prompt for input if stdin is a terminal (not when called from wizard)
+  if [[ -t 0 ]]; then
+    read -p "Press Enter to continue..." 2>/dev/null || true
+  fi
+}
+
+# Calculate exercise streak from log files
+calculate_exercise_streak() {
+  local DAILY_LOG_DIR="${DAILY_LOG_DIR:-$HOME/Documents/daily_logs}"
+  local today=$($DATE_CMD +"%Y-%m-%d")
+  local streak=0
+  local check_date="$today"
+  local days_checked=0
+  local max_days_to_check=365
+  
+  # Exercise keywords to look for
+  local exercise_pattern="workout|exercise|kettlebell|walk|run|weight|lifting|gym|fitness|training|cardio|strength|squat|deadlift|press|swing|snatch|clean|row|bike|cycling|yoga|stretch|active|movement"
+  
+  while [[ $days_checked -lt $max_days_to_check ]]; do
+    local log_file="${DAILY_LOG_DIR}/${check_date}.md"
+    
+    if [[ -f "$log_file" ]]; then
+      # Check if file contains exercise keywords (case insensitive)
+      if grep -qiE "$exercise_pattern" "$log_file" 2>/dev/null; then
+        streak=$((streak + 1))
+      else
+        break
+      fi
+    else
+      break
+    fi
+    
+    days_checked=$((days_checked + 1))
+    
+    # Go back one day
+    local prev_date=""
+    if [[ "$(uname)" == "Darwin" ]]; then
+      prev_date=$($DATE_CMD -v-1d -j -f "%Y-%m-%d" "$check_date" +"%Y-%m-%d" 2>/dev/null || echo "")
+      if [[ -z "$prev_date" ]]; then
+        local timestamp=$($DATE_CMD -j -f "%Y-%m-%d" "$check_date" +%s 2>/dev/null || echo "0")
+        if [[ "$timestamp" =~ ^[0-9]+$ ]] && [[ $timestamp -gt 0 ]]; then
+          local prev_timestamp=$((timestamp - 86400))
+          prev_date=$($DATE_CMD -r $prev_timestamp +"%Y-%m-%d" 2>/dev/null || echo "")
+        fi
+      fi
+    else
+      prev_date=$($DATE_CMD -d "$check_date -1 day" +"%Y-%m-%d" 2>/dev/null || echo "")
+      if [[ -z "$prev_date" ]]; then
+        local timestamp=$($DATE_CMD -d "$check_date" +%s 2>/dev/null || echo "0")
+        if [[ "$timestamp" =~ ^[0-9]+$ ]] && [[ $timestamp -gt 0 ]]; then
+          local prev_timestamp=$((timestamp - 86400))
+          prev_date=$($DATE_CMD -d "@$prev_timestamp" +"%Y-%m-%d" 2>/dev/null || echo "")
+        fi
+      fi
+    fi
+    
+    if [[ -z "$prev_date" ]] || [[ "$prev_date" == "$check_date" ]]; then
+      break
+    fi
+    
+    check_date="$prev_date"
+  done
+  
+  echo "$streak"
+}
+
+# Sync actual streaks from log files
+sync_streaks_from_logs() {
+  # Sync daily logging streak from actual log files
+  local actual_streak=0
+  local actual_longest=0
+  local total_days=0
+  local exercise_streak=0
+  
+  if command -v gtd-log-stats &>/dev/null; then
+    actual_streak=$(gtd-log-stats streak 2>/dev/null || echo "0")
+    actual_longest=$(gtd-log-stats longest 2>/dev/null || echo "0")
+    total_days=$(gtd-log-stats total 2>/dev/null || echo "0")
+  fi
+  
+  # Calculate exercise streak from log files
+  exercise_streak=$(calculate_exercise_streak 2>/dev/null || echo "0")
+  
+  # Update gamification file with actual values
+  python3 <<EOF
+import json
+import sys
+from datetime import datetime
+
+try:
+    with open("$GAMIFICATION_FILE", "r") as f:
+        data = json.load(f)
+    
+    # Initialize structures if missing
+    if "streaks" not in data:
+        data["streaks"] = {}
+    if "longest_streaks" not in data:
+        data["longest_streaks"] = {}
+    if "stats" not in data:
+        data["stats"] = {}
+    
+    # Always update daily logging streak from actual log files (more accurate)
+    actual_streak = int("$actual_streak" or "0")
+    actual_longest = int("$actual_longest" or "0")
+    total_days = int("$total_days" or "0")
+    exercise_streak = int("$exercise_streak" or "0")
+    
+    # Always update with actual values (not just when higher)
+    data["streaks"]["daily_logging"] = actual_streak
+    data["longest_streaks"]["daily_logging"] = actual_longest
+    data["stats"]["daily_logs"] = total_days
+    
+    # Update exercise streak from log files
+    # Only update if calculated streak is different (to avoid overwriting if manually set)
+    # But if calculated streak is 0 and stored is > 0, update to reflect reality
+    current_exercise_streak = data["streaks"].get("exercise", 0)
+    if exercise_streak == 0 and current_exercise_streak > 0:
+        # If no exercise found in recent logs, reset streak
+        data["streaks"]["exercise"] = 0
+    elif exercise_streak > current_exercise_streak:
+        # If calculated streak is higher, update it
+        data["streaks"]["exercise"] = exercise_streak
+    
+    with open("$GAMIFICATION_FILE", "w") as f:
+        json.dump(data, f, indent=2)
+except Exception as e:
+    # Silently fail - don't break the dashboard
+    pass
+EOF
+}
+
+# Show dashboard
+show_dashboard() {
+  # Sync actual streaks from log files before showing dashboard
+  sync_streaks_from_logs
+  
+  local data=$(get_gamification_data)
+  
+  # Use Python for proper JSON parsing
+  python3 <<PYTHON_SCRIPT
+import json
+import sys
+from datetime import datetime
+
+with open("$GAMIFICATION_FILE", "r") as f:
+    data = json.load(f)
+
+xp = data.get("xp", 0)
+total_xp = data.get("total_xp", 0)
+level = data.get("level", 1)
+stats = data.get("stats", {})
+streaks = data.get("streaks", {})
+unlocked = data.get("achievements_unlocked", [])
+
+# Calculate cumulative XP needed to reach a level
+def xp_for_level(lvl):
+    """Returns the total XP needed to reach level lvl"""
+    if lvl <= 1:
+        return 0
+    elif lvl <= 10:
+        # Levels 1-10: 100 XP per level (cumulative)
+        return (lvl - 1) * 100
+    else:
+        # Level 10 requires 900 XP (9 * 100)
+        # After level 10, each level requires 20% more XP than the previous
+        cumulative = 900  # XP for level 10
+        xp_per_level = 1000  # Base XP per level starting at level 11
+        for i in range(11, min(lvl + 1, 200)):  # Cap at level 200 to prevent overflow
+            cumulative += xp_per_level
+            xp_per_level = int(xp_per_level * 1.2)  # 20% increase
+            if xp_per_level > 1000000000:  # Safety check to prevent overflow
+                break
+        return cumulative
+
+def level_from_xp(total_xp):
+    """Calculate what level you should be based on total XP"""
+    if total_xp < 0:
+        return 1
+    
+    # Linear search is simpler and safer for reasonable XP amounts
+    level = 1
+    while level < 200:  # Reasonable upper limit
+        xp_needed = xp_for_level(level + 1)
+        if total_xp < xp_needed:
+            break
+        level += 1
+    
+    return level
+
+# Recalculate level to ensure it's correct (fixes stalled leveling)
+correct_level = level_from_xp(total_xp)
+# Always update if level is incorrect (handles both stalled and incorrectly high levels)
+if correct_level != level:
+    level = correct_level
+    # Update the file with correct level
+    data["level"] = level
+    with open("$GAMIFICATION_FILE", "w") as f:
+        json.dump(data, f, indent=2)
+
+xp_for_current = xp_for_level(level)
+xp_for_next = xp_for_level(level + 1)
+xp_progress = total_xp - xp_for_current
+xp_needed = xp_for_next - total_xp
+progress_pct = int((xp_progress / (xp_for_next - xp_for_current)) * 100) if xp_for_next > xp_for_current else 100
+
+print("\n" + "="*60)
+print("🎮 GTD GAMIFICATION DASHBOARD".center(60))
+print("="*60)
+print()
+print(f"📊 Level & Progress")
+print(f"   Level {level} | Total XP: {total_xp:,}")
+print(f"   Progress to Level {level + 1}: {xp_progress}/{xp_for_next - xp_for_current} ({progress_pct}%)")
+print(f"   XP needed for next level: {xp_needed:,}")
+print()
+
+print(f"🔥 Streaks")
+print(f"   Daily Logging: {streaks.get('daily_logging', 0)} days (Longest: {data.get('longest_streaks', {}).get('daily_logging', 0)})")
+print(f"   Task Completion: {streaks.get('task_completion', 0)} days (Longest: {data.get('longest_streaks', {}).get('task_completion', 0)})")
+print(f"   Reviews: {streaks.get('review', 0)} days (Longest: {data.get('longest_streaks', {}).get('review', 0)})")
+print(f"   Exercise: {streaks.get('exercise', 0)} days (Longest: {data.get('longest_streaks', {}).get('exercise', 0)})")
+print()
+
+print(f"📈 Statistics")
+print(f"   Tasks Completed: {stats.get('tasks_completed', 0)}")
+print(f"   Habits Completed: {stats.get('habits_completed', 0)}")
+print(f"   Projects Completed: {stats.get('projects_completed', 0)}")
+print(f"   Reviews Completed: {stats.get('reviews_completed', 0)}")
+print(f"   Daily Logs: {stats.get('daily_logs', 0)}")
+print(f"   Exercise Sessions: {stats.get('exercise_sessions', 0)}")
+print(f"   Wizard Uses: {stats.get('wizard_uses', 0)}")
+print()
+
+print(f"🏆 Achievements")
+print(f"   Unlocked: {len(unlocked)}/{30}")  # Approximate total
+print()
+
+# Show badges
+badges = data.get("badges", {})
+badges_lost = data.get("badges_lost", [])
+badges_recovered = data.get("badges_recovered", [])
+
+earned_badges = [b for b_id, b in badges.items() if b.get("earned", False) and b_id not in badges_lost]
+lost_badges_list = [badges.get(b_id, {}).get("name", b_id) for b_id in badges_lost if b_id in badges]
+
+print(f"🎖️  Badges")
+print(f"   Earned: {len(earned_badges)}")
+if earned_badges:
+    for b_id, b in badges.items():
+        if b.get("earned", False) and b_id not in badges_lost:
+            print(f"      ✓ {b.get('name', b_id)}")
+if lost_badges_list:
+    print(f"   Lost: {len(lost_badges_list)}")
+    for badge_name in lost_badges_list[:5]:  # Show first 5
+        print(f"      ✗ {badge_name}")
+    if len(lost_badges_list) > 5:
+        print(f"      ... and {len(lost_badges_list) - 5} more")
+print()
+
+PYTHON_SCRIPT
+  
+  # Only prompt for input if stdin is a terminal (not when called from wizard)
+  if [[ -t 0 ]]; then
+    read -p "Press Enter to continue..." 2>/dev/null || true
+  fi
+}
+
+# Main function
+main() {
+  init_gamification
+  
+  case "${1:-dashboard}" in
+    award)
+      award_xp "${2:-10}" "${3:-Activity}" "${4:-general}"
+      check_achievements
+      ;;
+    streak)
+      update_streak "${2:-daily_logging}"
+      ;;
+    sync)
+      sync_streaks_from_logs
+      echo "✓ Synced streaks from log files"
+      ;;
+    achievements)
+      check_achievements
+      ;;
+    badges)
+      check_badges
+      ;;
+    badge-progress|badges-progress|progress)
+      show_badge_progress
+      ;;
+    custom-badge)
+      shift
+      case "${1:-}" in
+        suggest|analyze)
+          if command -v gtd-suggest-badges &>/dev/null; then
+            gtd-suggest-badges suggest "${2:-week}" "${3:-hank}"
+          elif [[ -f "$HOME/code/dotfiles/bin/gtd-suggest-badges" ]]; then
+            "$HOME/code/dotfiles/bin/gtd-suggest-badges" suggest "${2:-week}" "${3:-hank}"
+          elif [[ -f "$HOME/code/personal/dotfiles/bin/gtd-suggest-badges" ]]; then
+            "$HOME/code/personal/dotfiles/bin/gtd-suggest-badges" suggest "${2:-week}" "${3:-hank}"
+          else
+            echo "❌ gtd-suggest-badges not found"
+          fi
+          ;;
+        review)
+          if command -v gtd-suggest-badges &>/dev/null; then
+            gtd-suggest-badges review
+          elif [[ -f "$HOME/code/dotfiles/bin/gtd-suggest-badges" ]]; then
+            "$HOME/code/dotfiles/bin/gtd-suggest-badges" review
+          elif [[ -f "$HOME/code/personal/dotfiles/bin/gtd-suggest-badges" ]]; then
+            "$HOME/code/personal/dotfiles/bin/gtd-suggest-badges" review
+          else
+            echo "❌ gtd-suggest-badges not found"
+          fi
+          ;;
+        approve)
+          approve_custom_badge "${2:-}"
+          ;;
+        reject)
+          reject_custom_badge "${2:-}"
+          ;;
+        create)
+          create_custom_badge
+          ;;
+        *)
+          echo "Usage: gtd-gamify custom-badge [command]"
+          echo ""
+          echo "Commands:"
+          echo "  suggest [range] [persona]  Have AI analyze logs and suggest badges"
+          echo "  review                     Review pending badge suggestions"
+          echo "  approve <number>           Approve a badge suggestion"
+          echo "  reject <number>           Reject a badge suggestion"
+          echo "  create                     Manually create a custom badge"
+          ;;
+      esac
+      ;;
+    dashboard|stats)
+      show_dashboard
+      ;;
+    *)
+      echo "Usage: gtd-gamify [command]"
+      echo ""
+      echo "Commands:"
+      echo "  dashboard       Show full gamification dashboard"
+      echo "  stats           Same as dashboard"
+      echo "  badge-progress  Show detailed badge progress and status"
+      echo "  progress        Same as badge-progress"
+      echo "  award <xp> <reason> [type]  Award XP manually"
+      echo "  streak <type>   Update streak (daily_logging, task_completion, review, exercise)"
+      echo "  achievements    Check and unlock achievements"
+      echo "  badges          Check and manage badges (earnable/loseable)"
+      echo "  custom-badge    Manage AI-suggested custom badges"
+      ;;
+  esac
+}
+
+main "$@"
+

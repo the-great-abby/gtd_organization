@@ -1,0 +1,32 @@
+---
+description: Treat the workspace as multiple repos; apply rules and changes across both
+alwaysApply: true
+---
+
+# Multi-repo workspace
+
+This workspace contains **two repositories**. Apply project rules and make changes across **both** as needed.
+
+## Repos in this workspace
+
+1. **gtd-organization-system** – GTD backend: API, MCP server, zsh scripts, launchd, config.
+2. **gtd-chat-tui-unified** – GTD TUI client and related tooling; consumes gtd-organization-system APIs.
+
+## How to work across both repos
+
+1. **Rules apply to both**  
+   All Cursor rules (TDD, docs sync, Docker env, etc.) apply to code and config in both `gtd-organization-system/` and `gtd-chat-tui-unified/`. When a rule says “update the API and client,” do so in the corresponding repo.
+
+2. **Cross-repo changes in one unit of work**  
+   When a change spans both repos (e.g. new API endpoint or env var), implement and document it in **both** in the same pass:
+   - Backend/API/config in `gtd-organization-system/`
+   - Client usage, env, or compose in `gtd-chat-tui-unified/`
+   - Docs and tests in the repo they belong to.
+
+3. **Use explicit paths**  
+   When editing or referring to files, use paths that make the repo clear (e.g. `gtd-organization-system/api/main.py`, `gtd-chat-tui-unified/DOCKER.md`) so changes land in the correct repo.
+
+4. **Search and read across both**  
+   For features, config, or bugs that touch “the system,” search and read under both root directories. Don’t assume a change is limited to one repo until you’ve checked the other.
+
+Treat the two repos as one system: rules and behavior stay consistent across both, and related changes are applied together.

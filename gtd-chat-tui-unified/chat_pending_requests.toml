@@ -1,0 +1,7 @@
+# Pending Ollama Controller requests (persisted so we can reconcile on restart).
+# Each entry is a request we submitted and are waiting for. The poller checks
+# status and removes entries when complete or failed.
+# [[pending]]
+# request_id = "chat_20260207_123456_12345"
+# submitted_at = "2026-02-07T12:34:56Z"
+# soul = "default"

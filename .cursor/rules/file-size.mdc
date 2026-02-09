@@ -1,0 +1,28 @@
+---
+description: Keep source files small for easier editing and LLM context
+alwaysApply: true
+---
+
+# Keep file sizes reasonable
+
+Smaller files are easier to reason about, review, and fit in LLM context.
+
+## Target
+
+- **Aim for under ~300 lines** per source file (Python, JS/TS, shell, etc.). Up to **~400 lines** is acceptable.
+- **Any file over ~400 lines should be refactored** until it’s a manageable size (under the target). When you touch a file that’s already over the limit, include a refactor in the same change (extract modules, helpers, or split by feature).
+- **Config, data, and generated files** (e.g. long TOML/JSON, lockfiles) are exempt when splitting isn’t practical.
+
+## When a file is over the limit (or getting there)
+
+1. **Extract by responsibility**: Move a coherent set of functions or a class into a new module (e.g. `gtd_api.py` → `gtd_api_core.py` + `gtd_api_extra.py`, or a `gtd_api/` package).
+2. **Extract helpers**: Move pure helpers, constants, or formatters to a `_helpers` or dedicated module and import them.
+3. **Split by feature**: One file per major feature or route group (e.g. one module per API domain) instead of one giant `main.py` or `api.py`.
+
+Refactor until the file is under the target; don’t leave oversized files in place.
+
+## Benefits
+
+- Full file fits in one context window, so the LLM can edit and reason about it in one go.
+- Fewer merge conflicts and clearer ownership.
+- Easier to test and navigate.

@@ -1,0 +1,31 @@
+---
+description: .env must pass through to Docker container via docker-compose
+globs: docker-compose*.yml,.env.example,Dockerfile
+alwaysApply: false
+---
+
+# Docker: .env pass-through to container
+
+When changing Docker or env configuration (in **either** gtd-organization-system or gtd-chat-tui-unified), keep application config flowing from `.env` into the container.
+
+## Required
+
+1. **Use `env_file: .env`** in `docker-compose.yml` so variables defined in `.env` are injected into the service(s). This passes through `GTD_API_URL`, `OLLAMA_*`, `GTD_BASE_DIR`, and any other app env vars without listing each one.
+
+2. **Override only when necessary** in the `environment:` block (e.g. `GTD_ORGANIZATION_SYSTEM_REPO: /gtd` for the container path, or `OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}` for Docker-specific defaults). Prefer `${VAR:-default}` so `.env` values are still used when set.
+
+3. **Document in `.env.example`** any variables that affect Docker (e.g. that `OLLAMA_HOST` can be set for host Ollama when running in Docker).
+
+## Example (docker-compose.yml)
+
+```yaml
+services:
+  app:
+    env_file: .env
+    environment:
+      # Container-specific override; everything else from .env
+      GTD_ORGANIZATION_SYSTEM_REPO: /gtd
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+```
+
+Do not remove `env_file: .env` or replace it with a long list of explicit variables; that would break pass-through of the rest of `.env`.

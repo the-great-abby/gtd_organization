@@ -1,0 +1,13 @@
+.venv/
+venv/
+.env
+bot_memories.json
+bot_memories.toml
+ponder_log.json
+ponder_log.toml
+queue_state.json
+*.pyc
+__pycache__/
+.Python
+*.egg-info/
+.eggs/

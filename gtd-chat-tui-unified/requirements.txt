@@ -1,0 +1,4 @@
+# GTD Chat/TUI Unified — Phase 1
+textual>=0.47.0
+ollama>=0.3.0
+tomlkit>=0.12.0

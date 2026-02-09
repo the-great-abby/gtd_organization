@@ -1,0 +1,29 @@
+---
+description: Display lists as numbered lists so users can reference items by number in follow-up commands
+globs: tui/**/*.py,service/**/*.py
+alwaysApply: false
+---
+
+# Numbered lists for command reference
+
+When the app displays a **list** that the user might reference in another command, follow these rules.
+
+## Display format
+
+1. **Always show lists as numbered lists** (1-based): `1. item`, `2. item`, …
+2. **Add a short hint** when it matters: e.g. "Reference: … @<number> …" or "Use … <number> or <name> to select."
+
+## Reference by number
+
+3. **Support selection by number** in the command that uses that list:
+   - Store the ordered list when displaying it (e.g. `self._last_<thing>_list`).
+   - When the user supplies a number (e.g. `advice @14`, `runbook 2`), resolve it to the item at that index (1-based).
+   - If the number is out of range or no list has been shown yet, show a clear error and tell them to run the list command first.
+
+## Examples in this codebase
+
+- **souls** → display `1. default`, `2. writing`, …; **advice @2** or **advice @writing** both work; @2 uses the stored list.
+- **runbook** (no arg) → display runbooks as `1. name`, `2. name`, …; **runbook 2** or **runbook &lt;name&gt;**.
+- **skill** (no arg) → same pattern.
+
+Keep numbering consistent and document the reference syntax in the list output or in help.
